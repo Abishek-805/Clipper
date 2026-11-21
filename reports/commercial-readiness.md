@@ -22,10 +22,16 @@ The original S01-E01 MKV took the full hardware path in a separate five-second a
 
 ## Release gates
 
+### Internal candidate verification, November 21
+
+The owner selected internal evaluation. The Windows x64 CPython 3.14 installer now verifies 27 pinned wheel hashes. On the developer laptop an extracted candidate installed into a fresh environment from an offline wheel directory, opened idle, inspected a source, created and reopened a manual draft, and exported verified H.264/AAC. With CUDA hidden, CPU int8 transcription returned 19 words. The test used the host's Python, FFmpeg and driver. A separate clean Windows machine remains pending.
+
+The [media acceptance run](commercial-media-acceptance.md) covers original synthetic interview, action, animation and broadcast recordings, including a corrected early-audio-end export defect. The full project suite passed 360 tests and 9 subtests. Internal verification advances the original gates below. Customer-footage review and redistribution terms remain open.
+
 | Release gate | Evidence from this checkout | Evidence needed to close it |
 | --- | --- | --- |
 | Product terms | The tracked tree contains third-party notices covering historical research. It has no top-level product license. | Owner selects terms and verifies rights to distribute contributed code and assets. Include the selected terms in the actual release. |
-| Reproducible installation | `setup.bat` upgrades pip and installs package ranges. The current environment contains NumPy 2.5.4, OpenCV wheel 4.14.0.94, PySceneDetect 0.7.3, faster-whisper 1.2.1, PyAV 18.1.0 and CTranslate2 4.9.0. | Build from a pinned, hashed dependency inventory, inventory native DLLs inside wheels, generate notices for the shipped payload and identify its checksum. Install and uninstall as a standard user on a clean supported Windows machine. |
+| Reproducible installation | The CPython 3.14 x64 lock, source archive builder, dependency inventory and extracted-package smoke test are available. Other supported Python builds use dependency ranges. | Verify installation and removal on a separate clean supported Windows machine. |
 | Media libraries | The external WinGet FFmpeg here identifies itself as Gyan 9.0.2 with `--enable-gpl --enable-version3 --enable-libx264`. No FFmpeg executable is tracked. PyAV wheels independently link FFmpeg and OpenCV ships a third-party notice in its wheel. | Decide which components customers install and which the vendor redistributes. Review the exact builds and codec licensing in target markets, with applicable notices and corresponding source for redistributed components where required. Review the Python wheels even if customers install the CLI separately. |
 | Acceleration and optional models | The README documents app-local CUDA libraries in an ignored research-runtime path. Optional Whisper model download happens during setup. A clean installation cannot assume those files exist. | Test a fresh supported NVIDIA install and a CPU-only install. Inventory each supplied runtime and model revision, provenance, terms and fallback. Benchmark cold and cached jobs separately. |
 | Customer acceptance | The documented activity selector yields provisional suggestions. The existing workflow supports manual intervals, review and local export. | Use rights-cleared recordings for a speech interview, fast action, animation and a recorded broadcast with multiple tracks. On each, verify first export, sound and sync, captions, cancellation, restart and re-export. Collect owner-rated clip usefulness separately. |

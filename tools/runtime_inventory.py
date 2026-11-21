@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import re
+import sysconfig
 from importlib.metadata import distribution
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -53,6 +54,8 @@ def write_inventory(lock, output):
                     "native_files": [], "model_files": [], "notices": [],
                 }
                 declared = set(metadata.get_all("License-File", []))
+                package_root = Path(dist.locate_file("")).resolve()
+                scripts = Path(sysconfig.get_path("scripts")).resolve()
                 for file in sorted(dist.files):
                     path = Path(file)
                     if "__pycache__" in path.parts:
@@ -64,7 +67,9 @@ def write_inventory(lock, output):
                     model = path.suffix.lower() in {".onnx", ".safetensors", ".gguf", ".pt", ".tflite"}
                     if not (native or notice or model):
                         continue
-                    installed = Path(dist.locate_file(file))
+                    installed = Path(dist.locate_file(file)).resolve()
+                    if not installed.is_relative_to(package_root) and installed.parent != scripts:
+                        raise ValueError(f"{name}: unexpected installed file location: {file}")
                     if notice:
                         contents = installed.read_bytes()
                         digest = hashlib.sha256(contents).digest()
