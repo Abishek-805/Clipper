@@ -1317,7 +1317,8 @@ def render(path: Path, output: Path, info: VideoInfo, clip: dict, words: list[Wo
                 audio_index = next((s["index"] for s in (info.streams or []) if s["type"] == "audio" and s["default"]),
                                    next((s["index"] for s in (info.streams or []) if s["type"] == "audio"), 0))
             track = next((s for s in (info.streams or []) if s["index"] == audio_index), {})
-            cmd += ["-map", f"0:{audio_index}", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-c:a", "aac", "-b:a", "192k"]
+            # Keep the requested picture interval when the selected audio track ends early.
+            cmd += ["-map", f"0:{audio_index}", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11,apad", "-c:a", "aac", "-b:a", "192k"]
             if track.get("language"):
                 cmd += ["-metadata:s:a:0", f"language={track['language']}"]
         else:

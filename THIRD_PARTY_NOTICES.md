@@ -1,5 +1,15 @@
 # Third-party notices
 
+## Windows runtime audit
+
+For a Windows x64 CPython 3.14 release candidate, run the following from the installed checkout, with a new output filename:
+
+```powershell
+.\.venv\Scripts\python.exe tools\runtime_inventory.py requirements-win-amd64-py314.lock runtime-notices.zip
+```
+
+The ZIP contains original notice files and an inventory of the locked packages, including available license metadata, project URLs, and SHA-256 digests of installed native files. Each native file or notice with an installed RECORD SHA-256 is checked against it. The wheel digests in the inventory come from the lock; the installer verifies the downloaded wheels. A missing notice or an empty license field needs separate review. External FFmpeg, GPU runtimes outside the environment, model weights and customer media require their own inventory when distributed.
+
 Task 05 did not copy or vendor third-party code, models, fonts, images, or media. The references below were inspected for architectural concepts and their license status; no copyright notice from those projects needs to be bundled for this change.
 
 | Project | Source / version considered | License checked | Use in Clipper |

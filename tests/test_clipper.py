@@ -46,6 +46,20 @@ class ClipperTests(unittest.TestCase):
             self.assertEqual("INFERENCE_DISABLED", result.outcome)
             self.assertEqual("unavailable", result.status)
 
+    def test_render_keeps_picture_after_selected_audio_ends(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self._make_video(root, False, duration=2)
+            recording = root / "short-track.mkv"
+            _run([self.ffmpeg, "-v", "error", "-i", str(source), "-f", "lavfi", "-i",
+                  "sine=duration=0.8", "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+                  "-c:a", "aac", str(recording)])
+            output = root / "draft.mp4"
+            result = render(recording, output, probe(recording), {"start": 0, "end": 1.8},
+                            [], True, threading.Event(), "libx264", captions_required=False)
+            self.assertEqual(result["audio_codec"], "aac")
+            self.assertAlmostEqual(result["duration"], 1.8, delta=.1)
+
     def test_scan_recurses_and_filters_extensions_and_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
