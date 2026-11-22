@@ -22,6 +22,12 @@ The original S01-E01 MKV took the full hardware path in a separate five-second a
 
 ## Release gates
 
+### Recovery and export checks, November 22
+
+On restart, interrupted jobs recover completed drafts from their manifests and distinguish them from partial files. Opening an interrupted or failed job preserves its status. Restoring a saved version validates its MP4 and SRT before replacing the current clip. A corrupted saved version was rejected without changing the current media or its manifest.
+
+On a copy of the S01-E01 game-master draft, NVENC rerendered the corrected “Akihiko Kayaba” caption from a glossary entry scoped to that recording. Restoring the prior version reproduced the original MP4 byte-for-byte. The hosted Windows acceptance workflow covers fresh installation and scripted manual and automatic export. Its hosted result remains pending.
+
 ### Internal candidate verification, November 21
 
 The owner selected internal evaluation. The Windows x64 CPython 3.14 installer now verifies 27 pinned wheel hashes. On the developer laptop an extracted candidate installed into a fresh environment from an offline wheel directory, opened idle, inspected a source, created and reopened a manual draft, and exported verified H.264/AAC. With CUDA hidden, CPU int8 transcription returned 19 words. The test used the host's Python, FFmpeg and driver. A separate clean Windows machine remains pending.

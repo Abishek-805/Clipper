@@ -17,7 +17,8 @@ def test_source_name_correction_stays_with_recording_and_escapes_ass():
         path.write_text(json.dumps({"replacements": [rule]}))
         assert load_glossary(path) == load_glossary(path, source=other) == []
         assert load_glossary(path, include_scoped=True)[0]["source_fingerprint"] == rule["source_fingerprint"]
-        words = [clipper.Word(i * .2, i * .2 + .18, token) for i, token in enumerate("It was Akihiko Kaya here".split())]
+        words = [clipper.Word(i * .2, i * .2 + .18, " " + token)
+                 for i, token in enumerate("It was Akihiko Kaya here".split())]
         # Force the original line break through the name to exercise both subtitle writers.
         with patch("captions.caption_line_break", return_value=3), patch("clipper.caption_line_break", return_value=3), patch("clipper.group_words", return_value=[words]):
             kwargs = {"glossary": load_glossary(path, source=source)}

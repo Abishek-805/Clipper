@@ -520,17 +520,19 @@ class Handler(BaseHTTPRequestHandler):
                 for manifest in (OUTPUT / "jobs").glob("*/analysis.json"):
                     try:
                         value = json.loads(manifest.read_text(encoding="utf-8"))
-                        if isinstance(value.get("source_path"), str):
+                        if isinstance(value, dict) and isinstance(value.get("source_path"), str):
                             known.append(value["source_path"])
                     except (OSError, ValueError):
                         continue
                 result = import_source(self.rfile, int(self.headers.get("Content-Length", "0")),
                     unquote(self.headers.get("X-Filename", "")), OUTPUT / "Imports", known)
-                return self._json(result)
             except (OSError, ValueError, RuntimeError) as exc:
-                return self._json({"error": str(exc)}, 400)
+                result, status = {"error": str(exc)}, 400
+            else:
+                status = 200
             finally:
                 with _LOCK: _STATE["importing"] = False
+            return self._json(result, status)
         if self.path == "/api/pick-file":
             # Drain the small retired request so Windows does not reset the response socket.
             self.rfile.read(min(1024, int(self.headers.get("Content-Length", "0"))))
@@ -609,7 +611,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError(_WHISPER_SETUP_MESSAGE)
                     job_id = "manual-" + time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
                     cancel = threading.Event()
-                    _STATE.update(state="running", rendering=False, status="Creating manual interval",
+                    _publish(state="running", rendering=False, status="Creating manual interval",
                                   job_id=job_id, report=None, job_folder=None, rerender_result=None, logs=[], model_status=None)
                     _CANCEL = cancel
                     def worker():
@@ -623,7 +625,7 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         thread.start()
                     except RuntimeError:
-                        _STATE.update(state="failed"); _CANCEL = None
+                        _finish_job(state="failed", status="Could not start manual render")
                         raise
                     return self._json({"job_id": job_id}, 202)
             except (OSError, ValueError, TypeError, RuntimeError) as exc:
