@@ -14,6 +14,16 @@ from clipper import (
 )
 
 
+def test_question_explanation_requires_a_timely_extended_response():
+    script = "Why use dry sand? Because water makes hot oil splatter. When flames spread, leave the kitchen immediately."
+    words = [Word(i, i + .8, token) for i, token in enumerate(script.split())]
+    assert clipper._question_explanation(words, 0, len(words))
+    assert not clipper._question_explanation(words, 4, len(words))
+    assert not clipper._question_explanation(words, 0, len(words) + 8)
+    delayed = words[:4] + [Word(w.start + 8, w.end + 8, w.text) for w in words[4:]]
+    assert not clipper._question_explanation(delayed, 0, len(words) + 8)
+
+
 class CandidateSelectionTests(unittest.TestCase):
     def test_question_followup_requires_a_subsequent_complete_nonquestion(self):
         words = [Word(i, i + .4, "why?" if i == 11 else "answer." if i == 23 else "word") for i in range(24)]
@@ -325,7 +335,7 @@ class CandidateSelectionTests(unittest.TestCase):
             select.assert_called_once()
             updated = json.loads((folder / "analysis.json").read_text(encoding="utf-8"))
             self.assertEqual(0, updated["candidate_selection"]["selected_count"])
-            self.assertEqual("scene-aware-variable-v2", updated["settings"]["candidate_engine"])
+            self.assertEqual("scene-aware-variable-v3", updated["settings"]["candidate_engine"])
 
     def test_analysis_arrays_are_reused_when_clip_settings_change(self):
         with tempfile.TemporaryDirectory() as tmp:

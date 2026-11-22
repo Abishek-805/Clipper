@@ -389,19 +389,42 @@ def _whisper_windows(command, duration, cancel):
         data = _run(command, cancel, text=False).stdout
         yield np.frombuffer(data, dtype="<f4"), 0, 0, len(data) / (4 * rate)
         return
-    with tempfile.TemporaryDirectory(prefix="clipper-audio-") as tmp:
-        pcm = Path(tmp) / "source.f32"
-        _run([*command[:-1], str(pcm)], cancel)
-        total = pcm.stat().st_size // 4
-        with pcm.open("rb") as stream:
-            for start in range(0, total, window):
-                if cancel.is_set():
-                    raise InterruptedError("Transcription cancelled")
-                end = min(total, start + window)
-                left, right = max(0, start - 2 * rate), min(total, end + 2 * rate)
-                stream.seek(left * 4)
-                data = stream.read((right - left) * 4)
-                yield np.frombuffer(data, dtype="<f4"), left / rate, start / rate, end / rate
+    # Keep only the previous and next two seconds around each inference window.
+    context = 2 * rate * 4
+    window_bytes = window * 4
+    with tempfile.TemporaryFile() as errors:
+        decoder = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors,
+                                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        try:
+            history, pending = b"", bytearray()
+            start = 0
+            while True:
+                while len(pending) < window_bytes + context:
+                    if cancel.is_set():
+                        raise InterruptedError("Transcription cancelled")
+                    chunk = decoder.stdout.read(min(rate * 4, window_bytes + context - len(pending)))
+                    if not chunk:
+                        if decoder.wait():
+                            errors.seek(0)
+                            raise RuntimeError(errors.read(2000).decode(errors="replace") or "Audio decode failed")
+                        break
+                    pending.extend(chunk)
+                if not pending:
+                    break
+                owned = min(window_bytes, len(pending))
+                if len(pending) % 4:
+                    raise RuntimeError("Incomplete float32 audio sample")
+                audio = np.frombuffer(history + pending, dtype="<f4")
+                end = start + owned // 4
+                yield audio, (start - len(history) // 4) / rate, start / rate, end / rate
+                history = bytes(pending[max(0, owned - context):owned])
+                del pending[:owned]
+                start = end
+        finally:
+            if decoder.poll() is None:
+                decoder.kill()
+            decoder.stdout.close()
+            decoder.wait()
 
 
 def transcribe(path: Path, has_audio: bool, model_size: str, cache: Path, cancel: threading.Event,
@@ -805,6 +828,24 @@ def _candidate_features(candidate: dict, visual: list[float], sound: list[float]
             "scene_changes": len(internal)}
 
 
+def _question_explanation(words, start, end):
+    """English cue for a question followed by a sustained explanation in this interval."""
+    spoken = [word for word in words if start <= word.start and word.end <= end]
+    if len(spoken) < 10 or end - spoken[-1].end > 4:
+        return False
+    question = next((i for i, word in enumerate(spoken)
+                     if word.end - start <= 8 and word.text.rstrip().endswith("?")), None)
+    if question is None or len(spoken) - question - 1 < 8:
+        return False
+    answer = spoken[question + 1:]
+    if answer[0].start - spoken[question].end > 4:
+        return False
+    clauses = [word for word in answer[:-4]
+               if word.text.strip(" .,!?:;").casefold() in {"because", "if", "when", "therefore"}]
+    return (len(clauses) >= 2 and clauses[0].start - answer[0].start <= 12 and
+            clauses[-1].start - clauses[0].start >= 3)
+
+
 def rank_candidates(candidates: list[dict], duration: float, motion: list[float], audio: list[float],
                     cuts: list[float], words: list[Word], min_length: int, max_length: int,
                     context_margin: float = 2.5, weights: dict | None = None,
@@ -837,8 +878,12 @@ def rank_candidates(candidates: list[dict], duration: float, motion: list[float]
                        for name in weights)
         score = max(0.0, min(1.0, positive - sum(CANDIDATE_SCORE_PENALTIES[name] * features[name]
                                                  for name in CANDIDATE_SCORE_PENALTIES)))
-        if "question_followup" in refined["sources"] and features["dialogue_completeness"] == 1:
-            score = min(1., score + .06)
+        if features["dialogue_completeness"] == 1:
+            if _question_explanation(local_words, refined["start"], refined["end"]):
+                refined["sources"] = [*refined["sources"], "question_explanation"]
+                score = min(1., score + .12)
+            elif "question_followup" in refined["sources"]:
+                score = min(1., score + .06)
         ranked.append({**refined, "feature_scores": features, "score": round(score, 4)})
     return ranked
 
@@ -866,6 +911,11 @@ def deduplicate_candidates(candidates: list[dict], iou_threshold: float = 0.35,
 SEMANTIC_CATEGORY_DIVERSITY_WEIGHT = 0.05
 
 
+def _has_evidence_warning(candidate):
+    return any(not isinstance(warning, dict) or warning.get("source") != "position"
+               for warning in candidate.get("zone_warnings", ()))
+
+
 def select_diverse_candidates(candidates: list[dict], count: int, duration: float,
                               minimum_distance: float = 5.0, minimum_score: float = 0.075,
                               cancel: threading.Event | None = None,
@@ -874,7 +924,7 @@ def select_diverse_candidates(candidates: list[dict], count: int, duration: floa
         raise ValueError("category_weight must be a finite nonnegative value")
     selected, rejected = [], []
     remaining = [c for c in candidates if c.get("boundary_valid", True) and c["score"] >= minimum_score]
-    unflagged = [c for c in remaining if not c.get("zone_warnings")]
+    unflagged = [c for c in remaining if not _has_evidence_warning(c)]
     if unflagged:
         remaining = unflagged
     categories = {c.get("semantic_category") for c in remaining
@@ -936,6 +986,8 @@ def select_diverse_candidates(candidates: list[dict], count: int, duration: floa
         candidate["reason"] = reason if reason_score >= 0.15 else "activity-only evidence; story meaning was not assessed"
         if "question_followup" in candidate.get("sources", []) and features["dialogue_completeness"] == 1:
             candidate["reason"] = "question and subsequent complete dialogue inside the selected interval"
+        if "question_explanation" in candidate.get("sources", []):
+            candidate["reason"] = "opening question followed by conditional or causal language within complete speech units"
         candidate["selected"] = True
     return sorted(selected, key=lambda item: item["start"]), rejected
 
@@ -1005,7 +1057,13 @@ def select_clips(duration: float, motion: list[float], audio: list[float], cuts:
             continue
         if warnings:
             candidate["score_before_zone_penalty"] = candidate["score"]
-            candidate["score"] = round(max(.075 if candidate["score"] >= .075 else 0, candidate["score"] * .7), 4)
+            penalty = .30
+            if not _has_evidence_warning(candidate):
+                # Position alone is weak evidence, particularly during a sustained exchange.
+                position_weight = .03 if "question_explanation" in candidate.get("sources", ()) else .12
+                penalty = position_weight * max(w["overlap_fraction"] for w in warnings)
+            candidate["score"] = round(max(.075 if candidate["score"] >= .075 else 0,
+                                           candidate["score"] * (1 - penalty)), 4)
         if include_ranges and not any(left <= interval[0] and interval[1] <= right for left, right in include_ranges):
             range_rejections.append({"start": interval[0], "end": interval[1], "reason": "outside manual include ranges"})
         elif any(interval[0] < right and interval[1] > left for left, right in exclude_ranges):
@@ -1033,7 +1091,7 @@ def select_clips(duration: float, motion: list[float], audio: list[float], cuts:
                                         "reason": "invalid refined boundary"})
         else:
             eligible.append(candidate)
-    unflagged = [c for c in eligible if not c.get("zone_warnings") and c.get("score", 0) >= .075]
+    unflagged = [c for c in eligible if not _has_evidence_warning(c) and c.get("score", 0) >= .075]
     selection_pool = unflagged or eligible
     unique, duplicate_rejections = deduplicate_candidates(selection_pool, cancel=cancel)
     score_floor = .075
@@ -1054,7 +1112,7 @@ def select_clips(duration: float, motion: list[float], audio: list[float], cuts:
     generated["rejections"].extend(range_rejections)
     generated["rejections"].extend(zone_rejections)
     generated["rejections"].extend({"start": c["start"], "end": c["end"], "reason": "soft zone warning; unflagged candidates available"}
-                                  for c in eligible if unflagged and c.get("zone_warnings"))
+                                  for c in eligible if unflagged and _has_evidence_warning(c))
     generated["rejections"].extend(credit_rejections)
     generated["rejections"].extend(boundary_rejections)
     generated["rejections"].extend(duplicate_rejections)
@@ -1639,7 +1697,7 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
     settings = {"model": model_size, "clip_count": clip_count, "min_length": min_length, "max_length": max_length,
                 "context_margin": context_margin, "source_profile": source_profile,
                 "include_ranges": include_ranges, "exclude_ranges": exclude_ranges,
-                "encoder": encoder, "candidate_engine": "scene-aware-variable-v2",
+                "encoder": encoder, "candidate_engine": "scene-aware-variable-v3",
                 "duplicate_engine": "iou-or-containment-v2",
                 "semantic_enabled": semantic_enabled, "transcription_enabled": transcription_enabled,
                 "editorial_engine": "editorial-v1", "local_editorial_model": os.getenv("CLIPPER_LOCAL_LLM_MODEL", ""),

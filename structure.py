@@ -148,7 +148,7 @@ def zone_check(candidate, zones):
         overlap = max(0., min(end, zone["end"]) - max(start, zone["start"]))
         if overlap <= 0:
             continue
-        item = dict(id=zone["id"], level=zone["level"], label=zone["label"],
+        item = dict(id=zone["id"], level=zone["level"], label=zone["label"], source=zone.get("source"),
                     overlap_fraction=round(overlap / max(.001, end - start), 6), reason=zone["reason"])
         if zone["level"] == "SOFT":
             warnings.append(item)

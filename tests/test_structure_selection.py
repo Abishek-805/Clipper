@@ -32,6 +32,15 @@ class ZoneSelectionTests(unittest.TestCase):
         selected, _ = select_diverse_candidates([flagged, clean], 2, 600)
         self.assertEqual(selected, [clean])
 
+    def test_position_only_warning_can_compete_with_unflagged_moments(self):
+        from clipper import select_diverse_candidates
+        features = dict(average_motion=.6, average_audio_energy=.4, speech_density=.8, dialogue_completeness=1)
+        first = dict(start=0, end=30, score=.8, feature_scores=features,
+                     zone_warnings=[{"source": "position"}])
+        later = dict(start=300, end=330, score=.6, feature_scores=features)
+        selected, _ = select_diverse_candidates([later, first], 1, 600)
+        self.assertEqual(selected, [first])
+
     def test_boundary_expansion_rechecked(self):
         raw = dict(start=10, end=30)
         refined = dict(start=10, end=45, boundary_valid=True, score=.8)
