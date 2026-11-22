@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shutil
+import tempfile
 import threading
 from pathlib import Path
 
@@ -107,6 +108,15 @@ def manual_clip(source: Path, folder: Path, cache_root: Path, audio_index, start
     return manifest
 
 
+def available_versions(target: Path) -> list[int]:
+    versions = []
+    for snapshot in target.parent.glob(f"{target.stem}.v*.json"):
+        match = re.fullmatch(re.escape(target.stem) + r"\.v([1-9]\d*)\.json", snapshot.name)
+        if match and snapshot.with_suffix(".mp4").is_file() and snapshot.with_suffix(".srt").is_file():
+            versions.append(int(match[1]))
+    return sorted(versions, reverse=True)
+
+
 def restore_version(folder: Path, filename: str, version: int):
     manifest_path = folder / "analysis.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -118,10 +128,23 @@ def restore_version(folder: Path, filename: str, version: int):
     if not snapshot.is_file():
         raise ValueError("This older version has no edit metadata; its media remains available in the job folder")
     prior = json.loads(snapshot.read_text(encoding="utf-8"))
-    prior_clip = next(x for x in prior["clips"] if x["filename"] == filename)
+    prior_clip = next((x for x in prior.get("clips", []) if isinstance(x, dict) and x.get("filename") == filename), None) if isinstance(prior, dict) else None
+    if not prior_clip:
+        raise ValueError("Saved version metadata is missing this clip")
     for suffix in (".mp4", ".srt"):
         if not target.with_name(f"{target.stem}.v{version}{suffix}").is_file():
             raise ValueError("Saved version is incomplete")
+    try:
+        duration = float(prior_clip["end"]) - float(prior_clip["start"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Saved version has invalid clip times") from exc
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Saved version has invalid clip times")
+    render = prior_clip.get("render") or {}
+    saved_video = snapshot.with_suffix(".mp4")
+    expected_audio = render["audio_codec"] is not None if "audio_codec" in render else clipper.probe(saved_video).has_audio
+    clipper.validate_output(saved_video, duration, expected_audio, snapshot.with_suffix(".srt"),
+                            captions_required=bool(render.get("subtitle_cues")), deep_verify=True)
     versions = [int(match.group(1)) for path in folder.glob(f"{target.stem}.v*.mp4")
                 if (match := re.fullmatch(re.escape(target.stem) + r"\.v(\d+)\.mp4", path.name))]
     next_version = max(versions, default=0) + 1
@@ -129,16 +152,22 @@ def restore_version(folder: Path, filename: str, version: int):
         current = target.with_suffix(suffix)
         shutil.copy2(current, target.with_name(f"{target.stem}.v{next_version}{suffix}"))
     clipper._write_manifest(target.with_name(f"{target.stem}.v{next_version}.json"), manifest)
-    try:
+    with tempfile.TemporaryDirectory(prefix=".restore-", dir=folder) as staging:
+        staged = Path(staging) / target.name
         for suffix in (".mp4", ".srt"):
-            shutil.copy2(target.with_name(f"{target.stem}.v{version}{suffix}"), target.with_suffix(suffix))
-        clip.clear()
-        clip.update(prior_clip)
-        clipper._write_manifest(manifest_path, manifest)
-    except Exception:
-        for suffix in (".mp4", ".srt"):
-            shutil.copy2(target.with_name(f"{target.stem}.v{next_version}{suffix}"), target.with_suffix(suffix))
-        raise
+            shutil.copy2(snapshot.with_suffix(suffix), staged.with_suffix(suffix))
+        replaced = []
+        try:
+            for suffix in (".mp4", ".srt"):
+                staged.with_suffix(suffix).replace(target.with_suffix(suffix))
+                replaced.append(suffix)
+            clip.clear()
+            clip.update(prior_clip)
+            clipper._write_manifest(manifest_path, manifest)
+        except Exception:
+            for suffix in replaced:
+                target.with_name(f"{target.stem}.v{next_version}{suffix}").replace(target.with_suffix(suffix))
+            raise
     return {"restored_version": version, "backup_version": next_version}
 
 

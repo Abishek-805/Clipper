@@ -2,6 +2,11 @@
 setlocal
 cd /d "%~dp0"
 
+if exist ".venv\Scripts\python.exe" goto activate
+if defined CLIPPER_PYTHON (
+    "%CLIPPER_PYTHON%" -m venv .venv || exit /b 1
+    goto activate
+)
 where py >nul 2>nul
 if errorlevel 1 (
     echo Python 3.11 or newer is recommended. Install it from https://www.python.org/downloads/windows/ and retry.
@@ -25,6 +30,7 @@ if not exist ".venv\Scripts\python.exe" (
     if /I not "%~1"=="--no-model" pause
     exit /b 1
 )
+:activate
 call .venv\Scripts\activate.bat || exit /b 1
 python -c "import sys,sysconfig; sys.exit(0 if sys.implementation.name == 'cpython' and sys.version_info[:2] == (3,14) and sysconfig.get_platform() == 'win-amd64' and not sysconfig.get_config_var('Py_GIL_DISABLED') else 1)"
 if errorlevel 1 (

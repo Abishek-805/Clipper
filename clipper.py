@@ -1167,7 +1167,19 @@ def _ass_text(words: list[Word], start: float, end: float, style: str | None = N
         override = anchor_override(anchor) if anchor else ""
         split = caption_line_break(line)
         text = ass_line(line) if split is None else ass_line(line[:split]) + "\\N" + ass_line(line[split:])
-        text, _ = apply_replacements(text, glossary or [], len(events) + 1)
+        visible = "\n".join(caption_lines(line))
+        corrected, replacements = apply_replacements(visible, glossary or [], len(events) + 1)
+        if replacements:
+            # Keep exact word timing only when the correction preserves token alignment.
+            tokens = iter(line)
+            aligned = karaoke and len(corrected.split()) == len(line) and len(visible.split()) == len(line)
+            def corrected_token(match):
+                prefix = ""
+                if aligned:
+                    word = next(tokens)
+                    prefix = f"{{\\kf{max(1, round((word.end - word.start) * 100))}}}"
+                return prefix + _ass_escape(match.group())
+            text = r"\N".join(re.sub(r"\S+", corrected_token, row) for row in corrected.splitlines())
         events.append(f"Dialogue: 0,{_ass_time(cue_start)},{_ass_time(cue_end)},Default,,0,0,0,,{override}{text.strip()}")
     return "\n".join(["[Script Info]", "ScriptType: v4.00+", "WrapStyle: 2", "ScaledBorderAndShadow: yes", "PlayResX: 1080", "PlayResY: 1920", "[V4+ Styles]", "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding", ass_style(style, placement), "[Events]", "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text", *events])
 
@@ -1423,7 +1435,7 @@ def render(path: Path, output: Path, info: VideoInfo, clip: dict, words: list[Wo
     ass_path = temp_video.with_suffix(".ass")
     duration = clip["end"] - clip["start"]
     selected_encoder, encoder_note = select_encoder(encoder)
-    glossary = load_glossary()
+    glossary = load_glossary(source=path)
     applied_replacements = []
     temp_srt.write_text(_srt(words, clip["start"], clip["end"], glossary=glossary,
                              applied=applied_replacements, caption_cues=caption_cues), encoding="utf-8")

@@ -28,8 +28,8 @@ def smoke(archive, python=None):
             cwd=folder, env=env, text=True).splitlines()
         ffmpeg, ffprobe = tools
         src = folder / "interview test.mp4"
-        subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=3",
-                        "-f", "lavfi", "-i", "sine=d=3", "-c:v", "libx264", "-c:a", "aac", str(src)], check=True)
+        subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=40",
+                        "-f", "lavfi", "-i", "sine=d=40", "-c:v", "libx264", "-c:a", "aac", str(src)], check=True)
         server = subprocess.Popen([python, "browser_preview.py", "--port", "0"], cwd=folder,
                                   env=env, stdout=subprocess.PIPE, text=True)
         try:
@@ -65,7 +65,18 @@ def smoke(archive, python=None):
                                  "-of", "json", str(output)]))["streams"]
             assert any(s["codec_name"] == "h264" and (s["width"], s["height"]) == (1080, 1920) for s in streams)
             assert any(s["codec_name"] == "aac" for s in streams)
-            print("Packaged app: idle launch, inspect, manual draft, reopen, export and FFprobe validation passed.")
+            job = api("api/start", {"source": str(src), "audio_index": 1,
+                                    "caption_mode": "None", "source_profile": "broadcast"})["job_id"]
+            deadline = time.monotonic() + 180
+            while time.monotonic() < deadline:
+                state = api("api/status")
+                if state.get("job_id") == job and state["state"] in {"completed", "failed", "interrupted"}:
+                    break
+                time.sleep(.25)
+            assert state.get("job_id") == job and state["state"] == "completed", state["status"]
+            drafts = state["report"]["drafts"]
+            assert drafts and all(d["technical_validation"] == "VALIDATED" for d in drafts), drafts
+            print(f"Packaged app passed idle launch, inspect, manual draft, reopen, export, FFprobe and automatic clipping ({len(drafts)} drafts).")
         finally:
             server.terminate()
             server.wait(timeout=15)

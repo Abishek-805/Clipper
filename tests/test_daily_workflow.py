@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import clipper
 from diagnostics import export_setup_errors
-from daily_workflow import byte_range, interval, manual_clip, restore_version, export_delivery
+from daily_workflow import available_versions, byte_range, interval, manual_clip, restore_version, export_delivery
 from tests import test_rerender as fixtures
 
 class DailyWorkflowTests(unittest.TestCase):
@@ -65,10 +65,23 @@ class DailyWorkflowTests(unittest.TestCase):
             captions = (folder/'clip_001.srt').read_text(encoding='utf-8')
             self.assertIn('00:00:00,000 --> 00:00:00,800', captions)
             self.assertIn('Edited', captions)
+            target = folder / 'clip_001.mp4'
+            self.assertEqual(available_versions(target), [2, 1])
+            old_video = folder / 'clip_001.v1.mp4'
+            saved_video = old_video.read_bytes()
+            current_video = target.read_bytes()
+            manifest = (folder / 'analysis.json').read_bytes()
+            old_video.write_bytes(b'truncated saved version')
+            with self.assertRaises((RuntimeError, ValueError)):
+                restore_version(folder, target.name, 1)
+            self.assertEqual(target.read_bytes(), current_video)
+            self.assertEqual((folder / 'analysis.json').read_bytes(), manifest)
+            old_video.write_bytes(saved_video)
             restored=restore_version(folder,'clip_001.mp4',1)
             self.assertEqual(original,(folder/'clip_001.mp4').read_bytes())
             self.assertEqual(1.5,json.loads((folder/'analysis.json').read_text())['clips'][0]['end'])
             self.assertEqual(3,restored['backup_version'])
+            self.assertEqual(available_versions(target), [3, 2, 1])
 
     def test_missing_caption_cache_does_not_silently_render(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -20,9 +20,9 @@ from model_manager import ModelManager
 from diagnostics import gpu_activity
 from source_import import import_source
 from source_profiles import validate_profile, profile_zones
-from daily_workflow import manual_clip, restore_version, byte_range, export_delivery, transcript_rows, whisper_transcript
+from daily_workflow import available_versions, manual_clip, restore_version, byte_range, export_delivery, transcript_rows, whisper_transcript
 from dialogue import release_cues
-from glossary import load_glossary, glossary_path
+from glossary import load_glossary, glossary_path, source_fingerprint
 from structure import prepare_structure, apply_overrides, write_json as write_structure_json
 from known_moments import interval_preview, load_review as load_known_review, save_decision as save_known_decision, preview as known_preview
 
@@ -41,14 +41,6 @@ _STATUS_REPORT_FIELDS = ("schema", "job_id", "source", "source_profile", "source
     "source_fingerprint", "selected_audio_stream_index", "selected_audio_stream", "caption_mode",
     "visual_analysis", "transcription_executed", "transcription_device", "transcription_compute_type", "transcription_fallback_reason", "cache",
     "candidate_count", "selected_draft_count", "selection_status", "job_output_directory", "failure", "drafts")
-_saved = _read_json(APP_STATE / "browser_preview_status.json")
-if isinstance(_saved, dict) and _saved.get("state") != "running":
-    _STATE.update(_saved)
-elif isinstance(_saved, dict) and _saved.get("state") == "running":
-    _STATE.update(_saved, state="interrupted", status="Previous browser job was interrupted; inspect its job folder before starting again.")
-_STATE["reviewing"] = False
-_STATE["rendering"] = False
-_STATE["importing"] = False
 
 PAGE = (Path(__file__).parent / "web" / "index.html").read_text(encoding="utf-8-sig")
 
@@ -112,22 +104,58 @@ def _finish_job(**changes):
         _publish(**changes)
 
 
-def _open_job(job_id: str, *, finished=False, status="Opened saved job", rerender_result=None):
-    folder = _job_path(job_id)
+def _read_job(folder: Path):
     report = json.loads((folder / "analysis.json").read_text(encoding="utf-8"))
+    if not isinstance(report, dict) or not isinstance(report.get("clips"), list):
+        raise ValueError("Saved job has no valid clip manifest")
     report["drafts"] = [{"filename": c["filename"], "srt": Path(c["filename"]).with_suffix(".srt").name,
         "start": c.get("start"), "end": c.get("end"), "edit_version": len(c.get("edit_history", [])),
-        "media_revision": str(artifact.stat().st_mtime_ns),
+        "media_revision": str(artifact.stat().st_mtime_ns), "available_versions": available_versions(artifact),
         "technical_validation": c.get("validation", "PROVISIONAL"), "caption_position": c.get("caption_position"),
         "overlays": c.get("overlays", {}), "render_preset": (c.get("render") or {}).get("render_preset", "fast"),
         "encoder": (c.get("render") or {}).get("encoder"), "encoder_note": (c.get("render") or {}).get("encoder_note"),
         "zone_warnings": c.get("zone_warnings", []), "selection_reason": c.get("reason", ""),
         "glossary_replacements": (c.get("render") or {}).get("glossary_replacements", [])}
-        for c in report.get("clips", []) if (artifact := _manifest_clip_path(folder, c.get("filename"))) is not None
+        for c in report["clips"] if isinstance(c, dict) and (artifact := _manifest_clip_path(folder, c.get("filename"))) is not None
         and artifact.is_file()]
+    report["selected_draft_count"] = len(report["drafts"])
+    return report
+
+
+def _saved_outcome(report):
+    if report.get("job_outcome") in {"failed", "interrupted", "completed"}:
+        return report["job_outcome"]
+    if report.get("queue_stage") in {"RENDERING", "READY_TO_RENDER", "ANALYZED"}:
+        return "interrupted"
+    return "completed"
+
+
+def _open_job(job_id: str, *, finished=False, status=None, rerender_result=None):
+    folder = _job_path(job_id)
+    report = _read_job(folder)
+    outcome = _saved_outcome(report)
     publish = _finish_job if finished else _publish
-    publish(state="completed", report=report, job_id=job_id, job_folder=str(folder),
-            rendering=False, rerender_result=rerender_result, status=status)
+    publish(state=outcome, report=report, job_id=job_id, job_folder=str(folder),
+            rendering=False, rerender_result=rerender_result,
+            status=status or f"Opened {outcome} job · {len(report['drafts'])} saved draft(s)")
+
+
+def _restore_session(saved):
+    if not isinstance(saved, dict):
+        return
+    _STATE.update(saved, reviewing=False, rendering=False, importing=False)
+    if saved.get("state") == "running" or saved.get("rendering"):
+        try:
+            folder = _job_path(saved.get("job_id"))
+            report = _read_job(folder)
+        except (OSError, ValueError, TypeError):
+            report = None
+        count = len(report["drafts"]) if report else 0
+        _STATE.update(state="interrupted", status=f"Previous operation interrupted · {count} saved draft(s)",
+                      report=report, model_status=None, rerender_result=None)
+
+
+_restore_session(_read_json(APP_STATE / "browser_preview_status.json"))
 
 
 def _run_job(source: Path, audio_index: int | None, caption_mode: str, job_id: str, source_profile="general", clip_count=None):
@@ -145,7 +173,7 @@ def _execute_job(source: Path, audio_index: int | None, caption_mode: str, job_i
     cache_key = hashlib.sha256(str(source.resolve()).casefold().encode("utf-8")).hexdigest()[:20]
     cache_dir = ANALYSIS_CACHE / cache_key
     stat = source.stat()
-    source_fp = hashlib.sha256(f"{source.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
+    source_fp = source_fingerprint(source)
     settings = _read_json(PREFERENCES) or {}
     os.environ["CLIPPER_RENDER_PRESET"] = "fast"
     model_size = "small"
@@ -315,8 +343,12 @@ class Handler(BaseHTTPRequestHandler):
                         if cached and cached[0] == modified:
                             manifest = cached[1]
                         else:
-                            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                            _MANIFEST_CACHE[job_id] = (modified, manifest)
+                            manifest = _read_json(manifest_path)
+                            if not isinstance(manifest, dict) or not isinstance(manifest.get("clips"), list):
+                                manifest = {}
+                            with _LOCK:
+                                _MANIFEST_CACHE.clear()
+                                _MANIFEST_CACHE[job_id] = (modified, manifest)
                     except (OSError, json.JSONDecodeError): manifest = {}
                     by_name = {item.get("filename"): item for item in manifest.get("clips", []) if isinstance(item, dict)}
                     for draft in report.get("drafts", []):
@@ -336,7 +368,7 @@ class Handler(BaseHTTPRequestHandler):
                 snapshot["gpu_activity"] = {**_GPU_SAMPLE["value"], "sampling": _GPU_SAMPLE["sampling"]}
             return self._json(snapshot)
         if parsed.path == "/api/glossary":
-            return self._json({"replacements": load_glossary()})
+            return self._json({"replacements": load_glossary(include_scoped=True)})
         if parsed.path == "/api/zones":
             try:
                 query = parse_qs(parsed.query)
@@ -357,7 +389,7 @@ class Handler(BaseHTTPRequestHandler):
             for path in sorted((OUTPUT / "jobs").glob("*/analysis.json"), reverse=True):
                 try:
                     value = json.loads(path.read_text(encoding="utf-8"))
-                    if isinstance(value.get("clips"), list):
+                    if isinstance(value, dict) and isinstance(value.get("clips"), list):
                         jobs.append({"id": path.parent.name, "source": value.get("source", path.parent.name)})
                 except (OSError, ValueError):
                     continue
