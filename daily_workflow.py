@@ -93,7 +93,7 @@ def manual_clip(source: Path, folder: Path, cache_root: Path, audio_index, start
     record["reframing"] = plan
     result = clipper.render(source, folder / record["filename"], info, record, words, info.has_audio, cancel,
         reframe_plan=plan,
-        audio_index=audio_index, captions_required=bool(words), render_preset=preset, overlays=overlays,
+        audio_index=audio_index, captions_required=None, render_preset=preset, overlays=overlays,
         caption_cues=clipper.clipped_cues(selected["cues"], start, end) if release_structure is not None else None)
     record.update(render=result, validation="VALIDATED")
     manifest["clips"] = [record]

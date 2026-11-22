@@ -1425,7 +1425,7 @@ def _render_filter(info: VideoInfo, clip: dict, ass_path: Path, reframe_plan: di
 def render(path: Path, output: Path, info: VideoInfo, clip: dict, words: list[Word], has_audio: bool,
            cancel: threading.Event, encoder: str = "auto", reframe_plan: dict | None = None,
            caption_shots: list[dict] | None = None, audio_index: int | None = None,
-           captions_required: bool = True, caption_cues: list[dict] | None = None,
+           captions_required: bool | None = True, caption_cues: list[dict] | None = None,
            caption_position: str | None = None, render_preset: str | None = None, overlays: dict | None = None) -> dict:
     render_preset = render_preset or os.getenv("CLIPPER_RENDER_PRESET", "standard")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1434,6 +1434,9 @@ def render(path: Path, output: Path, info: VideoInfo, clip: dict, words: list[Wo
     temp_srt = temp_video.with_suffix(".srt")
     ass_path = temp_video.with_suffix(".ass")
     duration = clip["end"] - clip["start"]
+    if captions_required is None:
+        captions_required = (bool(caption_cues) if caption_cues is not None else
+                             any(word.end > clip["start"] and word.start < clip["end"] for word in words))
     selected_encoder, encoder_note = select_encoder(encoder)
     glossary = load_glossary(source=path)
     applied_replacements = []
@@ -1615,7 +1618,7 @@ def rerender_single_clip(job_dir: Path, clip_id: str, start_s: float, end_s: flo
         started = time.perf_counter()
         result = render(source, temporary, info, {"start": start_s, "end": end_s}, words, info.has_audio,
                         cancel or threading.Event(), settings.get("encoder", "auto"), reframe_plan,
-                        clip_record.get("caption_placements"), audio_index, bool(words or caption_cues), caption_cues,
+                        clip_record.get("caption_placements"), audio_index, None, caption_cues,
                         caption_position, render_preset, overlays)
         if cancel and cancel.is_set():
             raise InterruptedError("Rerender cancelled")
@@ -1676,7 +1679,8 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
                   transcription_task: str = "transcribe", subtitle_index: int | None = None,
                   cache_root: Path | None = None, job_output_folder: Path | None = None,
                   structure_filter_enabled: bool = True, source_profile: str | None = None,
-                  editorial_enabled: bool = True, strict_captions: bool = False) -> int:
+                  editorial_enabled: bool = True, strict_captions: bool = False,
+                  continue_on_render_failure: bool = False) -> int:
     from source_profiles import validate_profile, FULL_FRAME
     if source_profile is not None:
         validate_profile(source_profile)
@@ -1738,6 +1742,7 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
     if requested_count is None:
         settings["clip_count_mode"] = "automatic"
     existing_manifest = {}
+    source_valid = False
     if manifest_path.exists():
         try:
             existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1752,7 +1757,7 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
         source_valid = existing_manifest.get("source_size") == source_stat.st_size and existing_manifest.get("source_mtime_ns") == source_stat.st_mtime_ns
         selection_report = existing_manifest.get("candidate_selection")
         complete_empty = isinstance(selection_report, dict) and selection_report.get("selected_count") == 0
-        resumable_partial = existing_manifest.get("queue_stage") == "READY_TO_RENDER"
+        resumable_partial = existing_manifest.get("queue_stage") in {"READY_TO_RENDER", "RENDERING", "COMPLETED_WITH_ERRORS"}
         if (files_valid or complete_empty) and not resumable_partial and source_valid and existing_manifest.get("settings") == settings:
             progress(f"Already completed; skipping {path.name}")
             return 0
@@ -2071,8 +2076,9 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
                             "activity_regions": [], "speech_regions": [], "full_analysis_file": audit_file}
     existing_by_interval = ({(round(item.get("start", -1), 3), round(item.get("end", -1), 3)): item
                              for item in existing_manifest.get("clips", []) if isinstance(item, dict)}
-                            if existing_manifest.get("settings") == settings else {})
+                            if source_valid and existing_manifest.get("settings") == settings else {})
     report_clips = []
+    render_failures = []
     review_artifacts = {"clip_review": "clip_review.md", "contact_sheet": None}
     processing_phase = "semantic" if semantic_only else "analysis" if analysis_only else "render"
     def persist(queue_stage: str):
@@ -2086,7 +2092,8 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
                     "metadata": asdict(info), "language": transcript.language, "output_resolution": "1080x1920",
                     "selected_audio_stream_index": audio_index, "caption_source": caption_source,
                     "transcription_task": transcription_task,
-                    "clips": report_clips, "candidate_selection": candidate_report, "editorial_analysis": editorial_summary,
+                    "clips": report_clips, "render_failures": render_failures,
+                    "candidate_selection": candidate_report, "editorial_analysis": editorial_summary,
                     "structure": {k: v for k, v in structure.items() if k != "tracks"},
                     "dialogue_source": dialogue_summary, "episode_units": unit_summary,
                     "semantic_analysis": semantic_summary, "candidate_storyboard": dict(storyboard_summary),
@@ -2146,7 +2153,14 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
             previous_filename = previous_mp4.name
             previous_srt = previous_mp4.with_suffix(".srt")
             try:
-                checked = validate_output(previous_mp4, clip["end"] - clip["start"], info.has_audio, previous_srt, cancel=cancel)
+                checked = validate_output(previous_mp4, clip["end"] - clip["start"], audio_index is not None,
+                                          previous_srt, cancel=cancel,
+                                          captions_required=bool((previous.get("render") or {}).get("subtitle_cues", True)))
+            except InterruptedError:
+                raise
+            except (RuntimeError, ValueError, OSError):
+                pass
+            else:
                 report_clips.append({**previous, **clip, "filename": previous_filename,
                                      "duration": round(clip["end"] - clip["start"], 3),
                                      "category": clip.get("editorial_category", clip.get("semantic_category", "activity-only")),
@@ -2155,8 +2169,6 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
                 progress(f"Reusing validated output {previous_filename} for {path.name}")
                 persist("RENDERING")
                 continue
-            except Exception:
-                pass
         if should_continue and not should_continue():
             break
         progress(f"Rendering clip {index}/{len(clips)} from {path.name}")
@@ -2178,16 +2190,27 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
                                        "obstructions": [], "evidence": str(exc)}
                                       for shot_id, (shot_start, shot_end) in enumerate(
                                           shot_intervals(clip["start"], clip["end"], cuts))]}
-        debug_image = write_reframe_debug(path, reframe_plan, folder / "reframe_debug" / f"clip_{index:03}.png")
+        debug_image = None
+        try:
+            debug_image = write_reframe_debug(path, reframe_plan, folder / "reframe_debug" / f"clip_{index:03}.png")
+        except (OSError, RuntimeError, ValueError) as exc:
+            progress(f"Framing preview unavailable · {exc}")
         reframe_plan["debug_image"] = str(debug_image.relative_to(folder)) if debug_image else None
         caption_plan = shot_placements(reframe_plan.get("shots", []), os.getenv("CLIPPER_CAPTION_PLACEMENT", "auto"))
         for shot, placement in zip(reframe_plan.get("shots", []), caption_plan):
             shot["caption_placement"] = placement
-        render_info = render(path, folder / filename, info, clip, words, audio_index is not None, cancel, encoder,
-                             reframe_plan, caption_plan, audio_index,
-                             caption_source != "None" and (not strict_captions or transcript.status != "no_audio_track"),
-                             caption_cues=clipped_cues(plot_dialogue["cues"], clip["start"], clip["end"])
-                             if caption_source == "Release subtitles" else None)
+        try:
+            render_info = render(path, folder / filename, info, clip, words, audio_index is not None, cancel, encoder,
+                                 reframe_plan, caption_plan, audio_index, None if caption_source != "None" else False,
+                                 caption_cues=clipped_cues(plot_dialogue["cues"], clip["start"], clip["end"])
+                                 if caption_source == "Release subtitles" else None)
+        except (RuntimeError, ValueError) as exc:
+            if not continue_on_render_failure:
+                raise
+            render_failures.append({"filename": filename, "start": clip["start"], "end": clip["end"], "error": str(exc)})
+            progress(f"{filename} skipped · {exc}")
+            persist("RENDERING")
+            continue
         stage_timings[f"clip_{index:03}_render_call_seconds"] = round(time.perf_counter() - clip_started, 3)
         stage_timings[f"clip_{index:03}_encoding_seconds"] = render_info.get("encode_seconds", 0)
         stage_timings[f"clip_{index:03}_validation_seconds"] = render_info.get("validation_seconds", 0)
@@ -2202,11 +2225,15 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
         if clip_validated:
             clip_validated(report_clip, folder / filename, (folder / filename).with_suffix(".srt"), render_info)
     stage_timings["rendering_seconds"] = round(time.perf_counter() - render_started, 3)
-    complete = len(report_clips) >= len(clips)
+    complete = len(report_clips) + len(render_failures) == len(clips)
     if complete and report_clips:
-        contact_sheet = _write_contact_sheet(folder, report_clips)
+        try:
+            contact_sheet = _write_contact_sheet(folder, report_clips)
+        except (OSError, RuntimeError, ValueError) as exc:
+            contact_sheet = None
+            progress(f"Review contact sheet unavailable · {exc}")
         if contact_sheet:
             review_artifacts["contact_sheet"] = contact_sheet.name
             progress(f"Review contact sheet · {contact_sheet.name}")
-    persist("COMPLETED" if complete else "READY_TO_RENDER")
+    persist("COMPLETED_WITH_ERRORS" if complete and render_failures else "COMPLETED" if complete else "READY_TO_RENDER")
     return len(report_clips)

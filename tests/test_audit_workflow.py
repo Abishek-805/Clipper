@@ -12,7 +12,7 @@ import browser_preview as browser
 import clipper
 import diagnostics
 import main
-from daily_workflow import transcript_rows
+from daily_workflow import manual_clip, transcript_rows
 from tests import test_rerender as fixtures
 
 
@@ -83,6 +83,49 @@ def test_static_speech_uses_source_time_not_window_index():
     words = [clipper.Word(10, 11, "A complete"), clipper.Word(11, 12, " answer.")]
     features = clipper._candidate_features(dict(start=10, end=12, sources=[]), [0.] * 15, [0.] * 15, words, [], [])
     assert features["static_interval"] == 0
+
+
+def test_captioned_source_can_export_a_silent_interval(tmp_path):
+    source, _, _ = fixtures.SingleClipRerenderTests().make_job(tmp_path)
+    transcript = clipper.TranscriptionResult("en", [clipper.Word(1.6, 1.9, " Later.")],
+                                             "transcribed", "cpu", "int8")
+    with patch("daily_workflow.whisper_transcript", return_value=transcript):
+        job = tmp_path / "manual"
+        result = manual_clip(source, job, tmp_path / "cache", 1, 0, 1.2,
+                             "Whisper transcription", False, threading.Event())
+    assert result["clips"][0]["validation"] == "VALIDATED"
+    assert (job / "clip_001.srt").read_text() == ""
+
+
+def test_daily_render_continues_after_one_candidate_fails(tmp_path):
+    source, _, _ = fixtures.SingleClipRerenderTests().make_job(tmp_path)
+    clips = [{"start": 0., "end": .8, "duration": .8}, {"start": 1., "end": 1.8, "duration": .8}]
+    selection = dict(candidate_count=2, rejected_count=0, selected_count=2, short_source_policy="none",
+                     activity_regions=[], speech_regions=[], candidates=clips, selected=clips, rejections=[])
+    folder = tmp_path / "job"
+    real_render = clipper.render
+    def render_candidate(*args, **kwargs):
+        if args[1].name == "clip_001.mp4":
+            raise RuntimeError("Incompatible candidate")
+        return real_render(*args, **kwargs)
+
+    with patch.object(clipper, "select_clips", return_value=selection), \
+         patch.object(clipper, "render", side_effect=render_candidate), \
+         patch.object(clipper, "write_reframe_debug", side_effect=OSError("Preview unavailable")):
+        assert clipper.process_video(source, tmp_path, "small", 2, 1, 2, threading.Event(), lambda _: None,
+                                     encoder="libx264", transcription_enabled=False, caption_source="None",
+                                     editorial_enabled=False, job_output_folder=folder, continue_on_render_failure=True) == 1
+    report = json.loads((folder / "analysis.json").read_text(encoding="utf-8"))
+    assert report["queue_stage"] == "COMPLETED_WITH_ERRORS"
+    assert report["render_failures"][0]["filename"] == "clip_001.mp4"
+    assert report["clips"][0]["filename"] == "clip_002.mp4"
+    assert browser._saved_outcome(browser._read_job(folder)) == "partial"
+    with patch.object(clipper, "select_clips", return_value=selection), patch.object(clipper, "render", wraps=real_render) as rerender:
+        assert clipper.process_video(source, tmp_path, "small", 2, 1, 2, threading.Event(), lambda _: None,
+                                     encoder="libx264", transcription_enabled=False, caption_source="None",
+                                     editorial_enabled=False, job_output_folder=folder, continue_on_render_failure=True) == 2
+    rerender.assert_called_once()
+    assert rerender.call_args.args[1].name == "clip_001.mp4"
 
 
 def test_cached_model_requires_weights_not_empty_directory(tmp_path):

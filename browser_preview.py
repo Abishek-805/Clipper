@@ -40,7 +40,7 @@ _WHISPER_SETUP_MESSAGE = ('Whisper small is missing. Run setup.bat and choose Y 
 _STATUS_REPORT_FIELDS = ("schema", "job_id", "source", "source_profile", "source_path", "source_size", "source_mtime_ns",
     "source_fingerprint", "selected_audio_stream_index", "selected_audio_stream", "caption_mode",
     "visual_analysis", "transcription_executed", "transcription_device", "transcription_compute_type", "transcription_fallback_reason", "cache",
-    "candidate_count", "selected_draft_count", "selection_status", "job_output_directory", "failure", "drafts")
+    "candidate_count", "selected_draft_count", "selection_status", "job_output_directory", "failure", "render_failures", "drafts")
 
 PAGE = (Path(__file__).parent / "web" / "index.html").read_text(encoding="utf-8-sig")
 
@@ -123,8 +123,10 @@ def _read_job(folder: Path):
 
 
 def _saved_outcome(report):
-    if report.get("job_outcome") in {"failed", "interrupted", "completed"}:
+    if report.get("job_outcome") in {"failed", "interrupted", "completed", "partial"}:
         return report["job_outcome"]
+    if report.get("queue_stage") == "COMPLETED_WITH_ERRORS":
+        return "partial" if report["drafts"] else "failed"
     if report.get("queue_stage") in {"RENDERING", "READY_TO_RENDER", "ANALYZED"}:
         return "interrupted"
     return "completed"
@@ -214,7 +216,7 @@ def _execute_job(source: Path, audio_index: int | None, caption_mode: str, job_i
             transcription_enabled=caption_mode.startswith("Whisper"), audio_index=audio_index,
             caption_source=caption_mode, transcription_task=task, cache_root=cache_dir,
             job_output_folder=job_dir, structure_filter_enabled=settings.get("structure_filter_enabled", True),
-            source_profile=source_profile, editorial_enabled=False, strict_captions=True)
+            source_profile=source_profile, editorial_enabled=False, strict_captions=True, continue_on_render_failure=True)
         outcome = "interrupted" if cancel.is_set() else "completed"
     except Exception as exc:
         outcome = "interrupted" if cancel.is_set() or isinstance(exc, InterruptedError) else "failed"
@@ -226,6 +228,10 @@ def _execute_job(source: Path, audio_index: int | None, caption_mode: str, job_i
         try: analysis = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
         except (OSError, json.JSONDecodeError): analysis = {}
         clips = analysis.get("clips", []) if isinstance(analysis, dict) else []
+        render_failures = analysis.get("render_failures", [])
+        if outcome == "completed" and render_failures:
+            outcome = "partial" if clips else "failed"
+            failure = f"{len(render_failures)} clip(s) could not render. See Processing details for the errors."
         transcription_cache = _read_json(cache_dir / "transcription.json") or {}
         transcription_message = analysis.get("transcription_message")
         fallback_reason = (transcription_message if transcription_message != "transcription cache hit"
