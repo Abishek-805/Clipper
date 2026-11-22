@@ -25,6 +25,20 @@ def test_question_explanation_requires_a_timely_extended_response():
 
 
 class CandidateSelectionTests(unittest.TestCase):
+    def test_sustained_background_audio_does_not_hide_visually_distinct_events(self):
+        duration = 1200
+        audio = [0.] * duration
+        audio[100:1100] = [.25] * 1000
+        motion = [0.] * duration
+        for start in (200, 810):
+            motion[start:start + 26] = [9.] * 26
+        report = select_clips(duration, motion, audio, [], [], None)
+        self.assertEqual(1, len(report["activity_regions"]))
+        self.assertEqual(2, len(report["selected"]))
+        for clip, center in zip(report["selected"], (213, 823)):
+            self.assertLessEqual(clip["start"], center)
+            self.assertGreaterEqual(clip["end"], center)
+
     def test_question_followup_requires_a_subsequent_complete_nonquestion(self):
         words = [Word(i, i + .4, "why?" if i == 11 else "answer." if i == 23 else "word") for i in range(24)]
         data = generate_candidates(30, [], [], [], words, 20, 30)
@@ -335,7 +349,7 @@ class CandidateSelectionTests(unittest.TestCase):
             select.assert_called_once()
             updated = json.loads((folder / "analysis.json").read_text(encoding="utf-8"))
             self.assertEqual(0, updated["candidate_selection"]["selected_count"])
-            self.assertEqual("scene-aware-variable-v3", updated["settings"]["candidate_engine"])
+            self.assertEqual("scene-aware-variable-v4", updated["settings"]["candidate_engine"])
 
     def test_analysis_arrays_are_reused_when_clip_settings_change(self):
         with tempfile.TemporaryDirectory() as tmp:

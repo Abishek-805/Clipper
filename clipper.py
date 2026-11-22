@@ -32,7 +32,7 @@ from structure import VERSION as STRUCTURE_VERSION, prepare_structure, zone_chec
 from dialogue import choose_dialogue, release_cues, clipped_cues, build_units, save_units
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
-ANALYSIS_ENGINE_VERSION = "nvdec-shared-visual-pass-v1"
+ANALYSIS_ENGINE_VERSION = "nvdec-shared-visual-pass-v2"
 CANDIDATE_SCORE_WEIGHTS = {
     "average_motion": 0.20, "peak_motion": 0.10, "motion_consistency": 0.08,
     "average_audio_energy": 0.18, "audio_energy_variation": 0.08,
@@ -152,14 +152,20 @@ def probe(path: Path) -> VideoInfo:
     return VideoInfo(float(data.get("format", {}).get("duration", 0)), int(video["width"]), int(video["height"]), fps, any(s.get("codec_type") == "audio" for s in streams), sum(s.get("codec_type") == "subtitle" for s in streams), details)
 
 
+def _audio_decode_command(path: Path, audio_index: int, rate: int, sample_format: str) -> list[str]:
+    # Raw PCM has no timestamps. Preserve a late track or discontinuity as silence.
+    return [ffmpeg_path() or _missing_tool("FFmpeg"), "-v", "error", "-i", str(path),
+            "-map", f"0:{audio_index}", "-ac", "1", "-af", f"aresample={rate}:async=1:first_pts=0",
+            "-f", sample_format, "-"]
+
+
 def _audio_energy(path: Path, duration: float, cancel: threading.Event, audio_index: int | None = None) -> list[float]:
     import numpy as np
     if audio_index is None:
         audio_index = next((s["index"] for s in probe(path).streams if s["type"] == "audio" and s["default"]), None)
         if audio_index is None:
             audio_index = next((s["index"] for s in probe(path).streams if s["type"] == "audio"), 0)
-    cmd = [ffmpeg_path() or _missing_tool("FFmpeg"), "-v", "error", "-i", str(path), "-map", f"0:{audio_index}", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    proc = subprocess.Popen(_audio_decode_command(path, audio_index, 8000, "s16le"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     bins = max(1, math.ceil(duration))
     totals = np.zeros(bins, dtype=np.float64)
@@ -446,7 +452,7 @@ def transcribe(path: Path, has_audio: bool, model_size: str, cache: Path, cancel
     manager = model_manager or _default_model_manager(model_size)
     settings = {"model": manager.model_identity(model_size), "language": language, "task": task,
                 "audio_stream_index": audio_index, "beam_size": 5,
-                "word_timestamps": True, "vad_filter": True}
+                "word_timestamps": True, "vad_filter": True, "audio_timebase": "source-v1"}
     fingerprint = _transcription_fingerprint(path, settings)
     if cache.exists():
         try:
@@ -473,8 +479,7 @@ def transcribe(path: Path, has_audio: bool, model_size: str, cache: Path, cancel
             selected = next((item["index"] for item in tracks if item["default"]), tracks[0]["index"] if tracks else None)
         if selected is None:
             return TranscriptionResult(None, [], "no_audio_track", "none", "none", outcome="NO_AUDIO", model=settings["model"])
-        cmd = [ffmpeg_path() or _missing_tool("FFmpeg"), "-v", "error", "-i", str(path), "-map", f"0:{selected}",
-               "-ac", "1", "-ar", "16000", "-f", "f32le", "-"]
+        cmd = _audio_decode_command(path, selected, 16000, "f32le")
         if progress:
             progress(f"Decoding audio stream {selected} · mono 16 kHz float32")
         words = []
@@ -689,13 +694,42 @@ def generate_candidates(duration: float, motion: list[float], audio: list[float]
 
     activity = detect_activity_regions(duration, motion, audio, words)
     result["activity_regions"] = activity
+    visual = sound = None
     for region in activity:
         if cancel and cancel.is_set():
             raise InterruptedError("Processing cancelled")
-        center = (region["start"] + region["end"]) / 2
-        for length in target_durations:
-            start = max(0.0, min(duration - length, center - length / 2))
-            add(start, start + length, "activity")
+        left, right = int(region["start"]), math.ceil(region["end"])
+        centers = []
+        if right - left > 2 * maximum:
+            # A sustained bed can merge distant events into a single region. Look for
+            # local contrast in either signal rather than only the louder signal.
+            if visual is None:
+                bins = math.ceil(duration)
+                visual = _robust_normalize((motion + [0.] * bins)[:bins])
+                sound = _robust_normalize((audio + [0.] * bins)[:bins])
+            backgrounds = [sorted(signal[left:right])[(right - left) // 2] for signal in (visual, sound)]
+            elevated = [index for index in range(left, right)
+                        if max(visual[index] - backgrounds[0], sound[index] - backgrounds[1]) >= .20]
+            peaks = {}
+            if elevated:
+                first = last = elevated[0]
+                for index in [*elevated[1:], right + 3]:
+                    if index - last > 2:
+                        if last - first >= 1:
+                            length = last - first + 1
+                            center = (first + last + 1) / 2
+                            region_id = int((center - left) / maximum)
+                            if region_id not in peaks or length > peaks[region_id][0]:
+                                peaks[region_id] = (length, center)
+                        first = index
+                    last = index
+            centers = [center for _, center in peaks.values()]
+        if not centers:
+            centers = [(region["start"] + region["end"]) / 2]
+        for center in centers:
+            for length in target_durations:
+                start = max(0.0, min(duration - length, center - length / 2))
+                add(start, start + length, "activity")
 
     dialogue = extract_speech_regions(words)
     result["speech_regions"] = dialogue
@@ -1713,7 +1747,7 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
     settings = {"model": model_size, "clip_count": clip_count, "min_length": min_length, "max_length": max_length,
                 "context_margin": context_margin, "source_profile": source_profile,
                 "include_ranges": include_ranges, "exclude_ranges": exclude_ranges,
-                "encoder": encoder, "candidate_engine": "scene-aware-variable-v3",
+                "encoder": encoder, "candidate_engine": "scene-aware-variable-v4",
                 "duplicate_engine": "iou-or-containment-v2",
                 "semantic_enabled": semantic_enabled, "transcription_enabled": transcription_enabled,
                 "editorial_engine": "editorial-v1", "local_editorial_model": os.getenv("CLIPPER_LOCAL_LLM_MODEL", ""),
