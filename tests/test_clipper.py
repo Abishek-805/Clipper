@@ -202,6 +202,24 @@ class ClipperTests(unittest.TestCase):
             self.assertEqual(("libx264", "NVENC unavailable (no CUDA encoder); using libx264"), clipper.select_encoder("auto"))
 
     @unittest.skipUnless(ffmpeg_path() and ffprobe_path(), "FFmpeg/FFprobe unavailable")
+    def test_fractional_cut_in_low_frame_rate_source_with_late_audio(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "delayed.mkv"
+            clipper._run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=2:d=4",
+                          "-itsoffset", "0.7", "-f", "lavfi", "-i", "sine=r=8000:d=3",
+                          "-c:v", "libx264", "-c:a", "aac", str(source)])
+            output = Path(folder) / "clip.mp4"
+            result = render(source, output, probe(source), {"start": .19, "end": 2.19}, [], True,
+                            threading.Event(), "libx264", captions_required=False)
+            self.assertTrue(result["audio_video_sync_checked"])
+            import numpy as np
+            pcm = clipper._run(["ffmpeg", "-v", "error", "-i", str(output), "-map", "0:a", "-ar", "8000",
+                                "-f", "s16le", "-"], text=False).stdout
+            samples = np.frombuffer(pcm, dtype=np.int16)
+            self.assertLess(np.abs(samples[:1600]).max(), 100)
+            self.assertGreater(np.abs(samples[8000:9600]).max(), 100)
+
+    @unittest.skipUnless(ffmpeg_path() and ffprobe_path(), "FFmpeg/FFprobe unavailable")
     def test_render_audio_subtitles_cpu_and_output_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

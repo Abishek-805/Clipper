@@ -11,7 +11,8 @@ import subprocess
 import threading
 import tempfile
 import time
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
+from itertools import accumulate
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
@@ -315,7 +316,8 @@ def _write_analysis_cache(path: Path, data: dict):
 def _write_manifest(path: Path, data: dict):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(data, stream, indent=2, ensure_ascii=False)
     temporary.replace(path)
 
 
@@ -378,6 +380,30 @@ def _write_contact_sheet(folder: Path, clips: list[dict]) -> Path | None:
         shutil.rmtree(temporary, ignore_errors=True)
 
 
+def _whisper_windows(command, duration, cancel):
+    """Yield PCM and source bounds; context overlaps but word ownership does not."""
+    import numpy as np
+    rate = 16000
+    window = 300 * rate
+    if duration is None or duration <= 300:
+        data = _run(command, cancel, text=False).stdout
+        yield np.frombuffer(data, dtype="<f4"), 0, 0, len(data) / (4 * rate)
+        return
+    with tempfile.TemporaryDirectory(prefix="clipper-audio-") as tmp:
+        pcm = Path(tmp) / "source.f32"
+        _run([*command[:-1], str(pcm)], cancel)
+        total = pcm.stat().st_size // 4
+        with pcm.open("rb") as stream:
+            for start in range(0, total, window):
+                if cancel.is_set():
+                    raise InterruptedError("Transcription cancelled")
+                end = min(total, start + window)
+                left, right = max(0, start - 2 * rate), min(total, end + 2 * rate)
+                stream.seek(left * 4)
+                data = stream.read((right - left) * 4)
+                yield np.frombuffer(data, dtype="<f4"), left / rate, start / rate, end / rate
+
+
 def transcribe(path: Path, has_audio: bool, model_size: str, cache: Path, cancel: threading.Event,
                progress: Callable[[str], None] | None = None, model_manager: ModelManager | None = None,
                audio_seconds: float | None = None, language: str | None = None,
@@ -418,7 +444,6 @@ def transcribe(path: Path, has_audio: bool, model_size: str, cache: Path, cancel
                                    "Whisper inference was disabled for this heuristic-only session",
                                    "INFERENCE_DISABLED", settings["model"])
     try:
-        import numpy as np
         selected = audio_index
         if selected is None:
             tracks = [item for item in (probe(path).streams or []) if item["type"] == "audio"]
@@ -429,22 +454,29 @@ def transcribe(path: Path, has_audio: bool, model_size: str, cache: Path, cancel
                "-ac", "1", "-ar", "16000", "-f", "f32le", "-"]
         if progress:
             progress(f"Decoding audio stream {selected} · mono 16 kHz float32")
-        decoded = _run(cmd, cancel, text=False)
-        waveform = np.frombuffer(decoded.stdout, dtype=np.float32).copy()
-        decoded_seconds = len(waveform) / 16000
-        if not len(waveform):
-            raise RuntimeError("Selected audio stream decoded to no samples")
-        if progress:
-            progress(f"Audio decoded · {decoded_seconds:.2f}s · {len(waveform)} samples")
-        segments, info, transcription_seconds, peak_vram = manager.transcribe(
-            waveform, cancelled=cancel.is_set, language=language, task=task, beam_size=5,
-            word_timestamps=True, vad_filter=True,
-        )
         words = []
-        for segment in segments:
-            for word in segment.words or []:
-                if word.start is not None and word.end is not None:
-                    words.append(Word(float(word.start), float(word.end), word.word))
+        decoded_seconds = transcription_seconds = 0
+        peak_vram = None
+        for waveform, offset, left, right in _whisper_windows(cmd, audio_seconds, cancel):
+            if not len(waveform):
+                continue
+            if progress:
+                progress(f"Transcribing source audio · {left:.0f}–{right:.0f}s")
+            segments, info, elapsed, peak = manager.transcribe(
+                waveform, cancelled=cancel.is_set, language=language, task=task, beam_size=5,
+                word_timestamps=True, vad_filter=True)
+            transcription_seconds += elapsed
+            decoded_seconds = right
+            if peak and (not peak_vram or peak["used_mib"] > peak_vram["used_mib"]):
+                peak_vram = peak
+            for segment in segments:
+                for word in segment.words or []:
+                    if word.start is not None and word.end is not None and left <= offset + (word.start + word.end) / 2 < right:
+                        words.append(Word(offset + float(word.start), offset + float(word.end), word.word))
+            if words and not language:
+                language = info.language
+        if not decoded_seconds:
+            raise RuntimeError("Selected audio stream decoded to no samples")
     except InterruptedError as exc:
         state = manager.get_status()
         return TranscriptionResult(None, [], "cancelled", state["device"], state["compute_type"], str(exc),
@@ -616,9 +648,13 @@ def generate_candidates(duration: float, motion: list[float], audio: list[float]
                                min(maximum, 40.0), min(maximum, 45.0), maximum})
     # Snap a small set of requested window sizes to scene ends instead of enumerating every cut pair.
     boundaries = [0.0] + sorted({float(c) for c in cuts if 0 < c < duration}) + [float(duration)]
+    previous_anchor = -math.inf
     for left in range(len(boundaries) - 1):
         if cancel and cancel.is_set():
             raise InterruptedError("Processing cancelled")
+        if duration >= 3600 and boundaries[left] - previous_anchor < min(4, minimum / 5):
+            continue
+        previous_anchor = boundaries[left]
         for target in target_durations:
             target_time = boundaries[left] + target
             position = bisect_left(boundaries, target_time, left + 1)
@@ -640,6 +676,7 @@ def generate_candidates(duration: float, motion: list[float], audio: list[float]
 
     dialogue = extract_speech_regions(words)
     result["speech_regions"] = dialogue
+    questions = {word.end for word in words if word.text.rstrip('"\'”’»」』）) ').endswith(("?", "？", "؟"))}
     # Accumulate adjacent speech units into complete, context-preserving dialogue candidates.
     for index, unit in enumerate(dialogue):
         if cancel and cancel.is_set():
@@ -661,7 +698,11 @@ def generate_candidates(duration: float, motion: list[float], audio: list[float]
                 break
             if raw_end - raw_start >= minimum:
                 add(raw_start, raw_end, "speech")
-                break
+                if (unit["end"] in questions and end_index > index and
+                        dialogue[end_index]["complete_sentence"] and dialogue[end_index]["end"] not in questions):
+                    add(raw_start, raw_end, "question_followup")
+                if unit["end"] not in questions or end_index > index:
+                    break
             end_index += 1
 
     result["candidates"] = list(proposals.values())
@@ -775,16 +816,29 @@ def rank_candidates(candidates: list[dict], duration: float, motion: list[float]
     visual = _robust_normalize((motion + [0.0] * bins)[:bins])
     sound = _robust_normalize((audio + [0.0] * bins)[:bins])
     units = extract_speech_regions(words)
+    cuts = sorted(cuts)
+    word_starts = [word.start for word in words]
+    unit_starts = [unit["start"] for unit in units]
+    # Prefix maxima retain overlapping subtitle cues, including unusually long ones.
+    word_ends = list(accumulate((word.end for word in words), max))
+    unit_ends = list(accumulate((unit["end"] for unit in units), max))
     for candidate in candidates:
         if cancel and cancel.is_set():
             raise InterruptedError("Processing cancelled")
-        refined = refine_clip_boundaries(candidate, duration, words, cuts, min_length, max_length,
-                                         context_margin=context_margin, speech_regions=units)
-        features = _candidate_features(refined, visual, sound, words, cuts, units)
+        margin = max_length + max(context_margin, 2)
+        lo, hi = candidate["start"] - margin, candidate["end"] + margin
+        local_words = words[bisect_left(word_ends, lo):bisect_right(word_starts, hi)]
+        local_units = units[bisect_left(unit_ends, lo):bisect_right(unit_starts, hi)]
+        local_cuts = cuts[bisect_left(cuts, lo):bisect_right(cuts, hi)]
+        refined = refine_clip_boundaries(candidate, duration, local_words, local_cuts, min_length, max_length,
+                                         context_margin=context_margin, speech_regions=local_units)
+        features = _candidate_features(refined, visual, sound, local_words, local_cuts, local_units)
         positive = sum(weights[name] * (refined["boundary_confidence"] if name == "boundary_confidence" else features[name])
                        for name in weights)
         score = max(0.0, min(1.0, positive - sum(CANDIDATE_SCORE_PENALTIES[name] * features[name]
                                                  for name in CANDIDATE_SCORE_PENALTIES)))
+        if "question_followup" in refined["sources"] and features["dialogue_completeness"] == 1:
+            score = min(1., score + .06)
         ranked.append({**refined, "feature_scores": features, "score": round(score, 4)})
     return ranked
 
@@ -792,14 +846,19 @@ def rank_candidates(candidates: list[dict], duration: float, motion: list[float]
 def deduplicate_candidates(candidates: list[dict], iou_threshold: float = 0.35,
                            cancel: threading.Event | None = None) -> tuple[list[dict], list[dict]]:
     kept, rejected = [], []
+    buckets = {}
     for candidate in sorted(candidates, key=lambda item: item["score"], reverse=True):
         if cancel and cancel.is_set():
             raise InterruptedError("Processing cancelled")
-        duplicate = next((prior for prior in kept if _duplicate_interval(candidate, prior, iou_threshold)), None)
+        spans = range(math.floor(candidate["start"] / 60), math.floor(candidate["end"] / 60) + 1)
+        neighbors = sorted({i for span in spans for i in buckets.get(span, ())})
+        duplicate = next((kept[i] for i in neighbors if _duplicate_interval(candidate, kept[i], iou_threshold)), None)
         if duplicate:
             rejected.append({"start": candidate["start"], "end": candidate["end"], "reason": "overlap duplicate",
                              "duplicate_of": [duplicate["start"], duplicate["end"]], "iou": round(_interval_iou(candidate, duplicate), 3)})
         else:
+            for span in spans:
+                buckets.setdefault(span, []).append(len(kept))
             kept.append(candidate)
     return kept, rejected
 
@@ -821,7 +880,7 @@ def select_diverse_candidates(candidates: list[dict], count: int, duration: floa
     categories = {c.get("semantic_category") for c in remaining
                   if c.get("semantic_category") not in (None, "UNCERTAIN")}
     use_category_diversity = len(categories) > 1 and category_weight > 0
-    region_count = max(2, min(5, count))
+    region_count = max(2, min(60, count))
     best_score = max((item["score"] for item in remaining), default=0)
     for candidate in candidates:
         candidate.pop("selection_diversity", None)
@@ -832,17 +891,19 @@ def select_diverse_candidates(candidates: list[dict], count: int, duration: floa
     while remaining and len(selected) < count:
         if cancel and cancel.is_set():
             raise InterruptedError("Processing cancelled")
+        represented = {clip["selection_diversity"]["temporal_region"] for clip in selected}
+        selected_categories = {clip.get("semantic_category") for clip in selected}
+        centers = sorted((clip["start"] + clip["end"]) / 2 for clip in selected)
         def diversity_score(item):
             center = (item["start"] + item["end"]) / 2
-            distance = min((abs(center - (clip["start"] + clip["end"]) / 2) for clip in selected), default=duration)
+            insertion = bisect_left(centers, center)
+            distance = min((abs(center - c) for c in centers[max(0, insertion-1):insertion+1]), default=duration)
             temporal = 0.7 + 0.3 * min(1.0, distance / max(1.0, duration / 4))
             region = min(region_count - 1, int(center / max(1.0, duration) * region_count))
-            represented = {clip.get("selection_diversity", {}).get("temporal_region") for clip in selected}
             coverage_bonus = (0.08 if item["score"] >= best_score * 0.85 and region not in represented
                               and len(represented) < region_count else 0.0)
             category = item.get("semantic_category")
-            category_bonus = category_weight if use_category_diversity and category not in (None, "UNCERTAIN") and all(
-                clip.get("semantic_category") != category for clip in selected) else 0.0
+            category_bonus = category_weight if use_category_diversity and category not in selected_categories | {None, "UNCERTAIN"} else 0.0
             item["_selection_diversity"] = {"temporal_factor": round(temporal, 4),
                                             "category_bonus": round(category_bonus, 4),
                                             "temporal_region": region,
@@ -873,6 +934,8 @@ def select_diverse_candidates(candidates: list[dict], count: int, duration: floa
                    (features["speech_density"] * features["dialogue_completeness"], "dialogue segment with complete speech units")]
         reason_score, reason = max(signals, key=lambda item: item[0])
         candidate["reason"] = reason if reason_score >= 0.15 else "activity-only evidence; story meaning was not assessed"
+        if "question_followup" in candidate.get("sources", []) and features["dialogue_completeness"] == 1:
+            candidate["reason"] = "question and subsequent complete dialogue inside the selected interval"
         candidate["selected"] = True
     return sorted(selected, key=lambda item: item["start"]), rejected
 
@@ -906,8 +969,13 @@ def parse_time_ranges(value: str) -> list[tuple[float, float]]:
     return ranges
 
 
+def automatic_clip_limit(duration: float) -> int:
+    """Render budget; eligible moments may be fewer, including zero."""
+    return max(1, min(200, math.ceil(duration / 300)))
+
+
 def select_clips(duration: float, motion: list[float], audio: list[float], cuts: list[float], words: list[Word],
-                 count: int = 5, min_length: int = 20, max_length: int = 55,
+                 count: int | None = 5, min_length: int = 20, max_length: int = 55,
                  minimum_distance: float = 5.0, context_margin: float = 2.5,
                  scoring_weights: dict | None = None, cancel: threading.Event | None = None,
                  include_ranges: list[tuple[float, float]] | None = None,
@@ -947,10 +1015,11 @@ def select_clips(duration: float, motion: list[float], audio: list[float], cuts:
     candidates = in_range
     credit_rejections, boundary_rejections, eligible = [], [], []
     valid_words = _valid_words(words, duration)
+    word_starts = [word.start for word in valid_words]
+    word_ends = list(accumulate((word.end for word in valid_words), max))
     for candidate in candidates:
         features = candidate["feature_scores"]
-        has_dialogue = any(
-            word.end > candidate["start"] and word.start < candidate["end"] for word in valid_words)
+        has_dialogue = bisect_right(word_ends, candidate["start"]) < bisect_left(word_starts, candidate["end"])
         quiet_static = (not has_dialogue and features.get("average_motion", 0) < .16 and
                         features.get("average_audio_energy", 0) < .08)
         likely_credits = quiet_static and (candidate["start"] >= duration * .84 or candidate["start"] <= duration * .08)
@@ -967,7 +1036,15 @@ def select_clips(duration: float, motion: list[float], audio: list[float], cuts:
     unflagged = [c for c in eligible if not c.get("zone_warnings") and c.get("score", 0) >= .075]
     selection_pool = unflagged or eligible
     unique, duplicate_rejections = deduplicate_candidates(selection_pool, cancel=cancel)
-    selected, selection_rejections = select_diverse_candidates(unique, count, duration, minimum_distance, cancel=cancel)
+    score_floor = .075
+    if count is None:
+        count = automatic_clip_limit(duration)
+        # Avoid padding a long stream with weak variants when stronger evidence is available.
+        if duration >= 3600:
+            score_floor = max(.18, .55 * max((item["score"] for item in unique), default=0))
+    selected, selection_rejections = select_diverse_candidates(unique, count, duration, minimum_distance,
+                                                              minimum_score=score_floor, cancel=cancel)
+    generated["score_floor"] = score_floor
     selected_ids = {id(candidate) for candidate in selected}
     for candidate in candidates:
         candidate["selected"] = id(candidate) in selected_ids
@@ -1267,7 +1344,7 @@ def _render_filter(info: VideoInfo, clip: dict, ass_path: Path, reframe_plan: di
     else:
         base = "[joined]"
         pieces.append("".join(labels) + f"concat=n={len(labels)}:v=1:a=0{base}")
-    pieces.append(f"{base}subtitles='{_escape_filter(ass_path)}',fps=30,format=yuv420p[v]")
+    pieces.append(f"{base}fps=30:start_time=0,subtitles='{_escape_filter(ass_path)}',format=yuv420p[v]")
     graph = ";".join(pieces)
     if render_preset == "fast":
         graph = graph.replace("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:10",
@@ -1318,7 +1395,7 @@ def render(path: Path, output: Path, info: VideoInfo, clip: dict, words: list[Wo
                                    next((s["index"] for s in (info.streams or []) if s["type"] == "audio"), 0))
             track = next((s for s in (info.streams or []) if s["index"] == audio_index), {})
             # Keep the requested picture interval when the selected audio track ends early.
-            cmd += ["-map", f"0:{audio_index}", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11,apad", "-c:a", "aac", "-b:a", "192k"]
+            cmd += ["-map", f"0:{audio_index}", "-af", "aresample=first_pts=0,loudnorm=I=-16:TP=-1.5:LRA=11,apad", "-c:a", "aac", "-b:a", "192k"]
             if track.get("language"):
                 cmd += ["-metadata:s:a:0", f"language={track['language']}"]
         else:
@@ -1517,7 +1594,7 @@ def rerender_single_clip(job_dir: Path, clip_id: str, start_s: float, end_s: flo
         temporary.with_suffix(".srt").unlink(missing_ok=True)
 
 
-def process_video(path: Path, output_root: Path, model_size: str, clip_count: int, min_length: int, max_length: int,
+def process_video(path: Path, output_root: Path, model_size: str, clip_count: int | None, min_length: int, max_length: int,
                   cancel: threading.Event, progress: Callable[[str], None], encoder: str = "auto",
                   model_manager: ModelManager | None = None, semantic_enabled: bool = False,
                   vision_manager: VisionModelManager | None = None, analysis_only: bool = False,
@@ -1537,6 +1614,9 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
     stage_timings = {}
     stage_started = time.perf_counter()
     info = probe(path)
+    requested_count = clip_count
+    if clip_count is None:
+        clip_count = automatic_clip_limit(info.duration)
     audio_tracks = [item for item in (info.streams or []) if item["type"] == "audio"]
     if audio_index is None and audio_tracks:
         audio_index = next((item["index"] for item in audio_tracks if item["default"]), audio_tracks[0]["index"])
@@ -1559,7 +1639,7 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
     settings = {"model": model_size, "clip_count": clip_count, "min_length": min_length, "max_length": max_length,
                 "context_margin": context_margin, "source_profile": source_profile,
                 "include_ranges": include_ranges, "exclude_ranges": exclude_ranges,
-                "encoder": encoder, "candidate_engine": "scene-aware-variable-v1",
+                "encoder": encoder, "candidate_engine": "scene-aware-variable-v2",
                 "duplicate_engine": "iou-or-containment-v2",
                 "semantic_enabled": semantic_enabled, "transcription_enabled": transcription_enabled,
                 "editorial_engine": "editorial-v1", "local_editorial_model": os.getenv("CLIPPER_LOCAL_LLM_MODEL", ""),
@@ -1585,6 +1665,8 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
     _write_manifest(folder / "structure.json", structure)
     if caption_source == "Release subtitles":
         release_cues(structure)  # Fail before decoding if no trustworthy caption track exists.
+    if requested_count is None:
+        settings["clip_count_mode"] = "automatic"
     existing_manifest = {}
     if manifest_path.exists():
         try:
@@ -1713,7 +1795,7 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
         progress(f"Transcription {transcript.status} · {transcript.device}/{transcript.precision} · {len(words)} words")
     stage_started = time.perf_counter()
     progress("Candidate ranking · CPU · cached visual/audio/dialogue signals")
-    selection = select_clips(info.duration, motion, energy, cuts, words, clip_count, min_length, max_length,
+    selection = select_clips(info.duration, motion, energy, cuts, words, requested_count, min_length, max_length,
                              context_margin=context_margin, cancel=cancel,
                              include_ranges=include_ranges, exclude_ranges=exclude_ranges,
                              zones=structure["active"], zone_filter_enabled=structure_filter_enabled)
@@ -1910,6 +1992,13 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
                         "category_diversity_weight": selection.get("category_diversity_weight", 0),
                         "activity_regions": selection["activity_regions"], "speech_regions": selection["speech_regions"],
                         "candidates": selection["candidates"], "rejections": selection["rejections"]}
+    candidate_report["minimum_score"] = selection.get("score_floor", .075)
+    if info.duration >= 3600 and not editorial_enabled and len(selection["candidates"]) > 500:
+        # Keep the full audit once, instead of rewriting it after each rendered clip.
+        audit_file = "candidate-analysis.json"
+        _write_manifest(folder / audit_file, candidate_report)
+        candidate_report = {**candidate_report, "candidates": clips, "rejections": [],
+                            "activity_regions": [], "speech_regions": [], "full_analysis_file": audit_file}
     existing_by_interval = ({(round(item.get("start", -1), 3), round(item.get("end", -1), 3)): item
                              for item in existing_manifest.get("clips", []) if isinstance(item, dict)}
                             if existing_manifest.get("settings") == settings else {})

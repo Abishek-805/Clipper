@@ -19,7 +19,7 @@ def whisper_transcript(source, info, cache_root, audio_index, caption_mode, allo
     manager = ModelManager("small", local_files_only=True)
     try:
         return clipper.transcribe(source, info.has_audio, "small", cache_root / key / "transcription.json", cancel,
-            model_manager=manager, audio_index=audio_index, allow_inference=allow_inference, progress=progress,
+            model_manager=manager, audio_seconds=info.duration, audio_index=audio_index, allow_inference=allow_inference, progress=progress,
             task="translate" if caption_mode == "Whisper translation to English" else "transcribe")
     finally:
         manager.release_whisper()

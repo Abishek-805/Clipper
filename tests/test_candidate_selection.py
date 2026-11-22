@@ -15,6 +15,29 @@ from clipper import (
 
 
 class CandidateSelectionTests(unittest.TestCase):
+    def test_question_followup_requires_a_subsequent_complete_nonquestion(self):
+        words = [Word(i, i + .4, "why?" if i == 11 else "answer." if i == 23 else "word") for i in range(24)]
+        data = generate_candidates(30, [], [], [], words, 20, 30)
+        self.assertTrue(any("question_followup" in c["sources"] for c in data["candidates"]))
+        data = generate_candidates(30, [], [], [], words[:-1], 20, 30)
+        self.assertFalse(any("question_followup" in c["sources"] for c in data["candidates"]))
+
+    def test_automatic_long_recordings_keep_separated_silent_events_across_source(self):
+        for hours in (3, 5):
+            duration = hours * 3600
+            motion = [0.] * duration
+            events = list(range(120, duration, 600))
+            for start in events:
+                motion[start:start + 25] = [9.] * 25
+            selection = select_clips(duration, motion, [], [], [], None)
+            self.assertEqual(hours * 12, clipper.automatic_clip_limit(duration))
+            self.assertEqual(len(events), len(selection["selected"]))
+            for start, clip in zip(events, selection["selected"]):
+                self.assertLessEqual(clip["start"], start + 10)
+                self.assertGreaterEqual(clip["end"], start + 15)
+            self.assertEqual(3, len(select_clips(duration, motion, [], [], [], 3)["selected"]))
+        self.assertEqual([], select_clips(duration, [], [], [], [], None)["selected"])
+
     def test_scene_proposals_produce_variable_durations(self):
         result = generate_candidates(100, [0.0] * 100, [0.0] * 100, [25, 51, 78], [], 20, 55)
         durations = {round(c["end"] - c["start"]) for c in result["candidates"] if "scene" in c["sources"]}
@@ -302,7 +325,7 @@ class CandidateSelectionTests(unittest.TestCase):
             select.assert_called_once()
             updated = json.loads((folder / "analysis.json").read_text(encoding="utf-8"))
             self.assertEqual(0, updated["candidate_selection"]["selected_count"])
-            self.assertEqual("scene-aware-variable-v1", updated["settings"]["candidate_engine"])
+            self.assertEqual("scene-aware-variable-v2", updated["settings"]["candidate_engine"])
 
     def test_analysis_arrays_are_reused_when_clip_settings_change(self):
         with tempfile.TemporaryDirectory() as tmp:

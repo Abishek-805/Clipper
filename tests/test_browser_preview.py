@@ -28,7 +28,8 @@ class BrowserPreviewTests(unittest.TestCase):
         try:
             base = f"http://127.0.0.1:{server.server_address[1]}"
             page = urlopen(base + "/", timeout=3).read().decode()
-            self.assertIn("Generate up to two provisional drafts", page)
+            self.assertIn("Generate automatic clips", page)
+            self.assertIn('id="clip-limit"', page)
             self.assertIn("Applied glossary replacements", page)
             self.assertIn("Save &amp; Re-render Clip", page)
             self.assertIn("data-nudge", page)

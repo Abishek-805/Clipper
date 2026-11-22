@@ -34,12 +34,17 @@ def test_browser_validates_profile_before_start_and_passes_it_to_worker():
     try:
         with patch.object(browser, "_probe_source", return_value=(Path("recording.mp4"), SimpleNamespace(streams=[]))), \
              patch.object(browser, "_run_job", side_effect=worker):
-            for profile in ["broadcast", "sports_gaming", "presentation", "animation", "general", "invalid"]:
+            for profile, limit, valid in [
+                    ("broadcast", None, True), ("sports_gaming", 18, True), ("presentation", 200, True),
+                    ("animation", 1, True), ("general", None, True), ("invalid", None, False),
+                    ("general", 0, False), ("general", 201, False), ("general", True, False),
+                    ("general", "2", False), ("general", 2.5, False)]:
                 browser._STATE.update(state="idle", rendering=False, importing=False, reviewing=False)
                 entered.clear()
                 body = dict(source="recording.mp4", audio_index=None, caption_mode="None", source_profile=profile)
+                if limit is not None: body["clip_count"] = limit
                 request = Request(base + "/api/start", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-                if profile == "invalid":
+                if not valid:
                     with pytest.raises(HTTPError) as error:
                         urlopen(request, timeout=3)
                     assert error.value.code == 400
@@ -49,7 +54,7 @@ def test_browser_validates_profile_before_start_and_passes_it_to_worker():
                     with urlopen(request, timeout=3) as response:
                         assert response.status == 202
                     assert entered.wait(3)
-                    assert received[-1][-1] == profile
+                    assert received[-1][-2:] == (profile, limit)
     finally:
         server.shutdown()
         server.server_close()

@@ -130,15 +130,15 @@ def _open_job(job_id: str, *, finished=False, status="Opened saved job", rerende
             rendering=False, rerender_result=rerender_result, status=status)
 
 
-def _run_job(source: Path, audio_index: int | None, caption_mode: str, job_id: str, source_profile="general"):
+def _run_job(source: Path, audio_index: int | None, caption_mode: str, job_id: str, source_profile="general", clip_count=None):
     global _CANCEL
     try:
-        _execute_job(source, audio_index, caption_mode, job_id, source_profile)
+        _execute_job(source, audio_index, caption_mode, job_id, source_profile, clip_count)
     except Exception as exc:
         _finish_job(state="failed", rendering=False, status=f"Could not run job: {exc}")
 
 
-def _execute_job(source: Path, audio_index: int | None, caption_mode: str, job_id: str, source_profile="general"):
+def _execute_job(source: Path, audio_index: int | None, caption_mode: str, job_id: str, source_profile="general", clip_count=None):
     validate_profile(source_profile)
     global _CANCEL
     job_dir = OUTPUT / "jobs" / job_id
@@ -181,7 +181,7 @@ def _execute_job(source: Path, audio_index: int | None, caption_mode: str, job_i
             with _LOCK: logs = list(_STATE.get("logs", [])) + [str(message)]
             _publish(status=str(message), logs=logs[-100:])
         task = "translate" if caption_mode == "Whisper translation to English" else "transcribe"
-        count = process_video(source, job_dir, model_size, 2, min_length, max_length, cancel,
+        count = process_video(source, job_dir, model_size, clip_count, min_length, max_length, cancel,
             progress, str(settings.get("encoder", "auto")), manager, False, None,
             transcription_enabled=caption_mode.startswith("Whisper"), audio_index=audio_index,
             caption_source=caption_mode, transcription_task=task, cache_root=cache_dir,
@@ -218,7 +218,7 @@ def _execute_job(source: Path, audio_index: int | None, caption_mode: str, job_i
                       "editorial": analysis.get("editorial_analysis", {}).get("cache_hits", 0),
                       "semantic": analysis.get("semantic_analysis", {}).get("cache_hits", 0)},
             "candidate_count": analysis.get("candidate_selection", {}).get("candidate_count", 0),
-            "selected_draft_count": len(clips), "selection_status": "PROVISIONAL",
+            "selected_draft_count": len(clips), "selection_status": "PROVISIONAL", "requested_clip_limit": clip_count,
             "job_output_directory": str(job_dir), "failure": failure,
             "drafts": [{"filename": c.get("filename"), "srt": Path(c.get("filename", "")).with_suffix(".srt").name,
                         "start": c.get("start"), "end": c.get("end"),
@@ -368,7 +368,8 @@ class Handler(BaseHTTPRequestHandler):
                 audio = [s for s in (info.streams or []) if s.get("type") == "audio"]
                 video = next((s for s in (info.streams or []) if s.get("type") == "video"), {})
                 return self._json({"name": source.name, "duration": info.duration, "width": info.width,
-                    "height": info.height, "video_codec": video.get("codec"), "audio": audio})
+                    "height": info.height, "video_codec": video.get("codec"), "audio": audio,
+                    "whisper_available": bool(audio) and _whisper_model_cached("small")})
             except Exception as exc: return self._json({"error": str(exc)}, 400)
         if parsed.path.startswith(("/files/", "/review-files/")):
             review = parsed.path.startswith("/review-files/")
@@ -426,13 +427,14 @@ class Handler(BaseHTTPRequestHandler):
                 _CANCEL = cancel = threading.Event()
             try:
                 result = self._browse_source(body, cancel)
+                status = 200
             except (OSError, ValueError, TypeError, RuntimeError) as exc:
-                return self._json({"error": str(exc)}, 400)
+                result, status = {"error": str(exc)}, 400
             finally:
                 with _LOCK:
                     _STATE["reviewing"] = False
                     _CANCEL = None
-            return self._json(result)
+            return self._json(result, status)
         if self.path == "/api/known-moments":
             reserved = False
             try:
@@ -594,9 +596,17 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"job_id": job_id}, 202)
             except (OSError, ValueError, TypeError, RuntimeError) as exc:
                 return self._json({"error": str(exc)}, 400)
-        if self.path == "/api/open-job":
+        if self.path in {"/api/open-job", "/api/open-job-folder"}:
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                if self.path == "/api/open-job-folder":
+                    folder = _job_path(body.get("job_id"))
+                    if not (folder / "analysis.json").is_file():
+                        raise ValueError("The saved job folder is unavailable.")
+                    if os.name != "nt":
+                        raise ValueError(f"Open the job folder at {folder}")
+                    os.startfile(folder)
+                    return self._json({"ok": True})
                 with _LOCK:
                     if _operation_active():
                         return self._json({"error": "An operation is already running"}, 409)
@@ -663,12 +673,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Select a valid audio track from the inspected source.")
             caption_mode = body.get("caption_mode")
             source_profile = validate_profile(body.get("source_profile", "general"))
+            clip_count = body.get("clip_count")
+            if clip_count is not None and (type(clip_count) is not int or not 1 <= clip_count <= 200):
+                raise ValueError("Maximum clips must be a whole number from 1 to 200, or blank for automatic.")
             if caption_mode not in _ALLOWED_CAPTIONS: raise ValueError("Unsupported caption mode.")
             if audio and caption_mode.startswith("Whisper") and not _whisper_model_cached("small"):
                 raise ValueError(_WHISPER_SETUP_MESSAGE)
             job_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
         except Exception as exc: return self._json({"error": str(exc)}, 400)
-        thread = threading.Thread(target=_run_job, args=(source, audio_index, caption_mode, job_id, source_profile), daemon=True)
+        thread = threading.Thread(target=_run_job, args=(source, audio_index, caption_mode, job_id, source_profile, clip_count), daemon=True)
         with _LOCK:
             if _operation_active():
                 return self._json({"error": "An operation is already running"}, 409)

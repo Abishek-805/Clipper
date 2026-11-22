@@ -4,8 +4,9 @@ Extract the entire ZIP to a writable folder in your Windows account. Use Windows
 
 1. Double-click **setup.bat**. Internet access is needed to install Python dependencies. Choose **N** at the Whisper prompt for a first export without captions. Choose **Y** for local speech recognition.
 2. Double-click **run.bat**. Keep the console open while using the browser editor.
-3. Choose one local recording. Select its audio track and caption mode. For a first test choose **None**, open **Find a moment and mark my own clip**, enter start and end times and preview the interval.
-4. Click **Create my draft**. Play it with sound. Correct the trim or captions if needed, then select **Export delivery files**. Find your delivery in the folder shown by the editor.
+3. Choose the recording, or paste its local path to avoid copying a multi-gigabyte file. Confirm the audio track if prompted. Click **Generate automatic clips**.
+4. Open the clips folder to review the finished MP4s and subtitles. Automatic mode can select up to 36 clips from three hours or 60 from five hours. Quality and overlap checks can return fewer. To set your own ceiling, enter **Maximum clips** before generating.
+5. To choose a specific moment yourself, open **Find a moment and mark my own clip**, enter the interval and click **Create my draft**.
 
 To finish, close the local server console. For a new version extract it into a new folder. Keep your earlier installation until you have backed up its `Shorts_Output` folder, which contains jobs, imports and exports. Preferences and analysis caches are stored under `%LOCALAPPDATA%\Clipper`. Moving an installation or its source recordings can affect reopening jobs with saved absolute paths.
 
