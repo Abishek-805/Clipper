@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -126,6 +127,53 @@ def test_daily_render_continues_after_one_candidate_fails(tmp_path):
                                      editorial_enabled=False, job_output_folder=folder, continue_on_render_failure=True) == 2
     rerender.assert_called_once()
     assert rerender.call_args.args[1].name == "clip_001.mp4"
+
+
+def test_browser_resume_uses_saved_plan_and_keeps_rendered_edits(local_console, tmp_path):
+    source, _, _ = fixtures.SingleClipRerenderTests().make_job(tmp_path)
+    clips = [{"start": 0., "end": .8, "duration": .8}, {"start": 1., "end": 1.8, "duration": .8}]
+    clip_report = dict(candidate_count=2, rejected_count=0, selected_count=2, short_source_policy="none",
+                       activity_regions=[], speech_regions=[], candidates=clips, selected=clips, rejections=[])
+    browser._write_json(browser.PREFERENCES, {"minimum": 1, "encoder": "libx264"})
+
+    def finish():
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            with urlopen(local_console + "/api/status", timeout=3) as response:
+                state = json.load(response)
+            if state["state"] != "running" and not state["rendering"]:
+                return state
+            time.sleep(.1)
+        pytest.fail("Job did not finish")
+
+    original_render = clipper.render
+    def render_first_attempt(*args, **kwargs):
+        if args[1].name == "clip_001.mp4":
+            raise RuntimeError("Temporary candidate failure")
+        return original_render(*args, **kwargs)
+
+    with patch.object(clipper, "select_clips", return_value=clip_report), \
+         patch.object(clipper, "render", side_effect=render_first_attempt):
+        job = post(local_console, "/api/start", {"source": str(source), "caption_mode": "None",
+                                                 "audio_index": 1, "clip_count": 2})["job_id"]
+        state = finish()
+    assert state["state"] == "partial" and state["can_resume"]
+    folder = browser.OUTPUT / "jobs" / job
+    post(local_console, "/api/rerender", {"job_id": job, "clip_id": "clip_002.mp4", "start": 1.1, "end": 1.9,
+                                         "caption_position": "bottom-safe", "captions": ""})
+    assert not finish()["rerender_result"].get("error")
+    before = (folder / "clip_002.mp4").read_bytes()
+    # Resume must ignore changed preferences and candidate ordering.
+    browser._write_json(browser.PREFERENCES, {"minimum": 3})
+    with patch.object(clipper, "select_clips", return_value={**clip_report, "selected": list(reversed(clips))}), \
+         patch.object(clipper, "render", wraps=original_render) as render:
+        assert post(local_console, "/api/resume", {"job_id": job})["job_id"] == job
+        state = finish()
+        render.assert_called_once()
+    assert state["state"] == "completed" and not state["can_resume"]
+    assert (folder / "clip_002.mp4").read_bytes() == before
+    assert [(clip["filename"], clip["start"]) for clip in state["report"]["drafts"]] == [
+        ("clip_001.mp4", 0.), ("clip_002.mp4", 1.1)]
 
 
 def test_cached_model_requires_weights_not_empty_directory(tmp_path):

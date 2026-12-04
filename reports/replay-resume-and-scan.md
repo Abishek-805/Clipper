@@ -1,0 +1,7 @@
+# Replay review, interrupted jobs and scan performance
+
+- New automatic jobs save the request and selected intervals. Resuming is explicit in the browser, continues in the original folder, and reuses finished drafts, including saved trims. Source changes, incompatible settings and unrecognized files in output slots stop the affected operation safely. Jobs created before requests were saved can still be opened for review.
+- The repeat detector compares seven small ordered source frames from pairs of completed clips of similar duration. On the five-hour synthetic fixture it flagged seven repeats of the first event in 1.11 seconds. Reversed motion and identical static views stayed unflagged in the regression. Both cuts remain available to review.
+- Integer 1, 2 and 4 FPS sources use their original sample rate for the visual pass. The matched 30-minute test with the same 2 FPS source and RTX 3050 went from 48.545 to 15.512 seconds and from 14,400 to 3,600 sampled frames. The motion arrays and cut timestamps matched exactly. The extra samples previously represented duplicate frames. The 8 FPS cadence still applies to typical HD footage, and the cause of the earlier cross-run visual slowdown remains unverified.
+
+The review warning uses visual similarity. Same-angle recordings with different speech, alternative replay camera angles and complex live streams still need independent evaluation. Human editorial quality and installation on a separate clean Windows machine remain open.

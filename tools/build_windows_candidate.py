@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES = """
 browser_preview.py captions.py clipper.py daily_workflow.py diagnostics.py dialogue.py
 editorial.py glossary.py gpu_analysis.py known_moments.py main.py model_manager.py
-nightly_queue.py queue_runner.py reframing.py source_import.py source_profiles.py
+nightly_queue.py queue_runner.py reframing.py replay_detection.py source_import.py source_profiles.py
 storyboard.py structure.py vision.py clipper_runtime/__init__.py clipper_runtime/cuda_dlls.py
 evaluation/anime_review.py evaluation/build_review_board.py web/index.html
 setup.bat run.bat run-browser-preview.bat requirements.txt requirements-win-amd64-py314.lock

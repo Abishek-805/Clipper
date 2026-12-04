@@ -15,6 +15,14 @@ class FakeDecoder:
  def terminate(self):self.done=True
 
 class GpuAnalysisTests(unittest.TestCase):
+ def test_integer_low_rate_source_avoids_duplicate_gpu_frames(self):
+  decoder=FakeDecoder(bytes(180 * 320 * 3 * 2))
+  with patch('gpu_analysis.subprocess.Popen',return_value=decoder) as launch,patch('gpu_analysis.ffmpeg_path',return_value='ffmpeg'):
+   _,_,_,stats=gpu_analysis.visual_signals(Path('slow.mkv'),1,2,threading.Event(),lambda _:None)
+  command=launch.call_args.args[0]
+  filters=command[command.index('-vf')+1]
+  self.assertIn('fps=2:',filters)
+  self.assertEqual(2,stats['frames_sampled'])
  def test_unsupported_decode_retries_with_cpu_decode_and_cuda_resize(self):
   info=clipper.VideoInfo(2,320,180,24,False,0)
   result=([0.0],[], "CPU decode + CUDA resize", {"device":"cpu-decode-cuda-resize"})

@@ -1714,7 +1714,7 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
                   cache_root: Path | None = None, job_output_folder: Path | None = None,
                   structure_filter_enabled: bool = True, source_profile: str | None = None,
                   editorial_enabled: bool = True, strict_captions: bool = False,
-                  continue_on_render_failure: bool = False) -> int:
+                  continue_on_render_failure: bool = False, preserve_render_plan: bool = False) -> int:
     from source_profiles import validate_profile, FULL_FRAME
     if source_profile is not None:
         validate_profile(source_profile)
@@ -1746,7 +1746,8 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
     exclude_ranges = parse_time_ranges(os.getenv("CLIPPER_EXCLUDE_RANGES", ""))
     settings = {"model": model_size, "clip_count": clip_count, "min_length": min_length, "max_length": max_length,
                 "context_margin": context_margin, "source_profile": source_profile,
-                "include_ranges": include_ranges, "exclude_ranges": exclude_ranges,
+                "include_ranges": [list(item) for item in include_ranges],
+                "exclude_ranges": [list(item) for item in exclude_ranges],
                 "encoder": encoder, "candidate_engine": "scene-aware-variable-v4",
                 "duplicate_engine": "iou-or-containment-v2",
                 "semantic_enabled": semantic_enabled, "transcription_enabled": transcription_enabled,
@@ -1763,20 +1764,20 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
                 "structure_filter_enabled": structure_filter_enabled, "structure_version": STRUCTURE_VERSION}
     progress("Structure inspection · chapters and embedded subtitle evidence; no AI")
     try:
-        structure = prepare_structure(path, cache_folder, folder, source_profile=source_profile)
+        structure = prepare_structure(path, cache_folder, source_profile=source_profile)
     except (subprocess.SubprocessError, OSError) as exc:
         structure = {"active": [], "detected": [], "status": "unavailable", "reason": str(exc)}
         progress(f"Structure inspection unavailable; unknown regions stay eligible: {exc}")
     settings["zone_overrides"] = structure.get("overrides", [])
     settings["subtitle_confirmations"] = structure.get("subtitle_confirmations", [])
     structure["filter_enabled"] = structure_filter_enabled
-    _write_manifest(folder / "structure.json", structure)
     if caption_source == "Release subtitles":
         release_cues(structure)  # Fail before decoding if no trustworthy caption track exists.
     if requested_count is None:
         settings["clip_count_mode"] = "automatic"
     existing_manifest = {}
     source_valid = False
+    saved_plan = None
     if manifest_path.exists():
         try:
             existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1789,12 +1790,22 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
             isinstance(c, dict) and (candidate := _manifest_clip_path(folder, c.get("filename"))) is not None and
             candidate.is_file() and candidate.with_suffix(".srt").is_file() for c in existing_clips)
         source_valid = existing_manifest.get("source_size") == source_stat.st_size and existing_manifest.get("source_mtime_ns") == source_stat.st_mtime_ns
+        if preserve_render_plan and "render_plan" in existing_manifest:
+            if not source_valid or existing_manifest.get("settings") != settings:
+                raise ValueError("Source or clipping settings changed since the render plan was saved. Generate a new job.")
+            saved_plan = existing_manifest["render_plan"]
+            if not isinstance(saved_plan, list) or any(
+                not isinstance(item, dict) or not all(type(item.get(k)) in (int, float) for k in ("start", "end", "duration"))
+                or not 0 <= item["start"] < item["end"] <= info.duration for item in saved_plan
+            ):
+                raise ValueError("The saved render plan is invalid.")
         selection_report = existing_manifest.get("candidate_selection")
         complete_empty = isinstance(selection_report, dict) and selection_report.get("selected_count") == 0
         resumable_partial = existing_manifest.get("queue_stage") in {"READY_TO_RENDER", "RENDERING", "COMPLETED_WITH_ERRORS"}
         if (files_valid or complete_empty) and not resumable_partial and source_valid and existing_manifest.get("settings") == settings:
             progress(f"Already completed; skipping {path.name}")
             return 0
+    _write_manifest(folder / "structure.json", structure)
     if info.duration < min_length:
         manifest = {"source": path.name, "source_path": str(path), "source_size": source_stat.st_size,
                     "source_mtime_ns": source_stat.st_mtime_ns, "settings": settings, "source_duration": info.duration,
@@ -2080,7 +2091,7 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
             if release_vision_on_exit:
                 vision.release()
         stage_timings["semantic_analysis_seconds"] = round(time.perf_counter() - semantic_started, 3)
-    clips = selection["selected"]
+    clips = saved_plan if saved_plan is not None else selection["selected"]
     for candidate_id, candidate in enumerate(selection["candidates"], 1):
         candidate["candidate_id"] = f"candidate_{candidate_id:03}"
     storyboard_summary = {"status": "unavailable", "path": None, "candidate_count": 0}
@@ -2102,7 +2113,9 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
                         "activity_regions": selection["activity_regions"], "speech_regions": selection["speech_regions"],
                         "candidates": selection["candidates"], "rejections": selection["rejections"]}
     candidate_report["minimum_score"] = selection.get("score_floor", .075)
-    if info.duration >= 3600 and not editorial_enabled and len(selection["candidates"]) > 500:
+    if saved_plan is not None:
+        candidate_report = existing_manifest["candidate_selection"]
+    elif info.duration >= 3600 and not editorial_enabled and len(selection["candidates"]) > 500:
         # Keep the full audit once, instead of rewriting it after each rendered clip.
         audit_file = "candidate-analysis.json"
         _write_manifest(folder / audit_file, candidate_report)
@@ -2112,10 +2125,25 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
                              for item in existing_manifest.get("clips", []) if isinstance(item, dict)}
                             if source_valid and existing_manifest.get("settings") == settings else {})
     report_clips = []
+    retained = set()
+    if saved_plan is not None:
+        expected = {f"clip_{index:03}.mp4" for index in range(1, len(saved_plan) + 1)}
+        for previous in existing_clips:
+            filename = previous.get("filename")
+            previous_mp4 = _manifest_clip_path(folder, filename)
+            if filename not in expected or filename in retained or previous_mp4 is None:
+                raise ValueError("The saved clip manifest does not match its render plan.")
+            validate_output(previous_mp4, previous["end"] - previous["start"], audio_index is not None,
+                            previous_mp4.with_suffix(".srt"), cancel=cancel,
+                            captions_required=bool((previous.get("render") or {}).get("subtitle_cues", True)))
+            retained.add(filename)
+            report_clips.append(previous)
     render_failures = []
     review_artifacts = {"clip_review": "clip_review.md", "contact_sheet": None}
     processing_phase = "semantic" if semantic_only else "analysis" if analysis_only else "render"
     def persist(queue_stage: str):
+        if preserve_render_plan:
+            report_clips.sort(key=lambda item: item["filename"])
         stage_timings["episode_total_seconds"] = round(time.perf_counter() - total_started, 3)
         stage_history = existing_manifest.get("stage_timings_by_pass", {})
         if not isinstance(stage_history, dict):
@@ -2150,6 +2178,8 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
                     "transcription_audio_seconds": transcript.audio_seconds, "transcription_rtf": transcript.real_time_factor,
                     "transcription_vram_before": transcript.vram_before, "transcription_vram_after": transcript.vram_after,
                     "transcription_peak_vram": transcript.peak_vram}
+        if preserve_render_plan:
+            manifest["render_plan"] = clips
         _write_manifest(manifest_path, manifest)
         review = [f"# Clip review · {path.name}", "", f"Source duration: {info.duration:.3f}s",
                   f"Narrative analysis: {editorial_summary['status']}", ""]
@@ -2171,12 +2201,23 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
         return 0
 
     render_started = time.perf_counter()
+    if preserve_render_plan:
+        persist("RENDERING")
     for index, clip in enumerate(clips, 1):
         if cancel.is_set():
             raise InterruptedError("Processing cancelled")
         if should_continue and not should_continue():
             break
         filename = f"clip_{index:03}.mp4"
+        if filename in retained:
+            progress(f"Kept validated output {filename}, including any saved edits")
+            continue
+        if preserve_render_plan and any(os.path.lexists((folder / filename).with_suffix(ext)) for ext in (".mp4", ".srt")):
+            error = "This output slot already contains a file outside the saved manifest. Existing files were retained."
+            render_failures.append({"filename": filename, "start": clip["start"], "end": clip["end"], "error": error})
+            progress(f"{filename} skipped · {error}")
+            persist("RENDERING")
+            continue
         previous = existing_by_interval.get((round(clip["start"], 3), round(clip["end"], 3)))
         if previous:
             previous_mp4 = _manifest_clip_path(folder, previous.get("filename"))
@@ -2261,6 +2302,15 @@ def process_video(path: Path, output_root: Path, model_size: str, clip_count: in
     stage_timings["rendering_seconds"] = round(time.perf_counter() - render_started, 3)
     complete = len(report_clips) + len(render_failures) == len(clips)
     if complete and report_clips:
+        from replay_detection import mark_possible_replays
+        try:
+            replays = mark_possible_replays(path, report_clips, cancel)
+            if replays:
+                progress(f"Review · {replays} possible replay(s) · retained all validated clips")
+        except InterruptedError:
+            pass  # Cancelling the optional review does not cancel finished exports.
+        except Exception as exc:
+            progress(f"Replay review unavailable · {exc}")
         try:
             contact_sheet = _write_contact_sheet(folder, report_clips)
         except (OSError, RuntimeError, ValueError) as exc:

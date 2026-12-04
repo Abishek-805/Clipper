@@ -11,6 +11,8 @@ Clipper already scans an entire source, combines dialogue, motion and audio evid
 
 ## Ranked changes for the current Windows pipeline
 
+The follow-up implemented the first item as a review warning. Clipper compares seven ordered frame samples from rendered intervals of similar length and requires visible motion. It flagged seven repeated clips in the five-hour fixture and kept all eight outputs. A regression used reversed motion and identical static shots as negative cases. Alternate camera angles, significantly different trims and playback-speed changes remain outside the verified cases.
+
 | Priority | Proposed change | How to test it |
 | --- | --- | --- |
 | 1 | **Expose likely repeats before promoting more clips.** Current deduplication compares source intervals. Sample several ordered frame fingerprints per eligible candidate from the existing visual pass. Compare only the shortlisted intervals. An audio or transcript match can corroborate a visual match. Surface uncertain matches as a review warning and keep distinct speech on the same camera angle eligible. | Include replays, changed overlays, static broadcast shots with different speech, and repeated same-angle gameplay with different outcomes. Measure repeat recall and distinct-event false suppression separately. |

@@ -21,13 +21,19 @@ def visual_signals(path: Path, duration: float, source_fps: float, cancel: threa
     import numpy as np
     from scenedetect import ContentDetector, FrameTimecode
 
-    width, height, sample_fps = 320, 180, 8
+    width, height = 320, 180
+    # Integer-rate sources on the original 8 Hz grid add no evidence when duplicated.
+    sample_fps = int(source_fps) if source_fps in (1, 2, 4) else 8
+    motion_stride = max(1, sample_fps // 2)
     decode_args = [] if software_decode else ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
     upload = "format=nv12,hwupload_cuda," if software_decode else ""
     decoder = "CPU decode" if software_decode else "GPU NVDEC decode"
+    sample = f"fps={sample_fps}:start_time=0"
+    resize = f"{upload}scale_cuda={width}:{height}:format=nv12,hwdownload,format=nv12"
+    filters = f"{sample},{resize},format=bgr24"
     command = [ffmpeg_path(), "-v", "error", *decode_args,
         "-i", str(path), "-t", str(duration), "-map", "0:v:0", "-an", "-sn", "-dn",
-        "-vf", f"fps=8:start_time=0,{upload}scale_cuda=320:180:format=nv12,hwdownload,format=nv12,format=bgr24",
+        "-vf", filters,
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
     if cancel.is_set():
         raise InterruptedError("Processing cancelled")
@@ -60,7 +66,7 @@ def visual_signals(path: Path, duration: float, source_fps: float, cancel: threa
                     raise RuntimeError("NVDEC returned an incomplete analysis frame")
                 frame = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3)
                 cuts.extend(float(point.seconds) for point in detector.process_frame(FrameTimecode(index, fps=float(sample_fps)), frame))
-                if index % 4 == 0:
+                if index % motion_stride == 0:
                     gray = cv2.cvtColor(cv2.resize(frame, (160, 90)), cv2.COLOR_BGR2GRAY)
                     if previous is not None:
                         second = min(len(motion)-1, max(0, int(index/sample_fps-.25)))
@@ -88,6 +94,6 @@ def visual_signals(path: Path, duration: float, source_fps: float, cancel: threa
             watcher.join(timeout=1)
     stats = {"device": "cpu-decode-cuda-resize" if software_decode else "cuda-nvdec", "resize_device": "cuda", "measurement_device": "cpu",
         "frames_decoded": index, "frame_count_basis": f"sampled frames downloaded after {decoder}",
-        "frames_sampled": sampled, "scene_sample_fps": sample_fps, "sample_rate_fps": 2,
+        "frames_sampled": sampled, "scene_sample_fps": sample_fps, "sample_rate_fps": sample_fps / motion_stride,
         "sample_resolution": [width, height], "seconds": round(time.perf_counter()-started, 3), "command": command}
-    return motion, sorted(set(cuts)), f"{len(cuts)} cut(s) found · {decoder} + CUDA resize at 8 fps", stats
+    return motion, sorted(set(cuts)), f"{len(cuts)} cut(s) found · {decoder} + CUDA resize at {sample_fps} fps", stats

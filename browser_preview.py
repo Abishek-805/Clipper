@@ -104,8 +104,26 @@ def _finish_job(**changes):
         _publish(**changes)
 
 
+def _resume_request(folder: Path):
+    request = _read_json(folder / "job-request.json")
+    if (isinstance(request, dict) and request.get("schema") == 1
+            and all(isinstance(request.get(key), str) for key in
+                    ("source", "source_fingerprint", "caption_mode", "source_profile", "started_at"))
+            and isinstance(request.get("preferences"), dict)):
+        return request
+    return None
+
+
 def _read_job(folder: Path):
-    report = json.loads((folder / "analysis.json").read_text(encoding="utf-8"))
+    manifest = folder / "analysis.json"
+    if manifest.is_file():
+        report = json.loads(manifest.read_text(encoding="utf-8"))
+    else:
+        request = _resume_request(folder)
+        if request is None:
+            raise ValueError("Saved job has no analysis or request")
+        report = {"source": Path(request["source"]).name, "source_path": request["source"],
+                  "clips": [], "job_outcome": "interrupted"}
     if not isinstance(report, dict) or not isinstance(report.get("clips"), list):
         raise ValueError("Saved job has no valid clip manifest")
     report["drafts"] = [{"filename": c["filename"], "srt": Path(c["filename"]).with_suffix(".srt").name,
@@ -115,7 +133,7 @@ def _read_job(folder: Path):
         "overlays": c.get("overlays", {}), "render_preset": (c.get("render") or {}).get("render_preset", "fast"),
         "encoder": (c.get("render") or {}).get("encoder"), "encoder_note": (c.get("render") or {}).get("encoder_note"),
         "zone_warnings": c.get("zone_warnings", []), "selection_reason": c.get("reason", ""),
-        "glossary_replacements": (c.get("render") or {}).get("glossary_replacements", [])}
+        "possible_replay": c.get("possible_replay"), "glossary_replacements": (c.get("render") or {}).get("glossary_replacements", [])}
         for c in report["clips"] if isinstance(c, dict) and (artifact := _manifest_clip_path(folder, c.get("filename"))) is not None
         and artifact.is_file()]
     report["selected_draft_count"] = len(report["drafts"])
@@ -160,23 +178,36 @@ def _restore_session(saved):
 _restore_session(_read_json(APP_STATE / "browser_preview_status.json"))
 
 
-def _run_job(source: Path, audio_index: int | None, caption_mode: str, job_id: str, source_profile="general", clip_count=None):
+def _run_job(source: Path, audio_index: int | None, caption_mode: str, job_id: str, source_profile="general", clip_count=None, *, resume=False):
     global _CANCEL
     try:
-        _execute_job(source, audio_index, caption_mode, job_id, source_profile, clip_count)
+        _execute_job(source, audio_index, caption_mode, job_id, source_profile, clip_count, resume=resume)
     except Exception as exc:
         _finish_job(state="failed", rendering=False, status=f"Could not run job: {exc}")
 
 
-def _execute_job(source: Path, audio_index: int | None, caption_mode: str, job_id: str, source_profile="general", clip_count=None):
+def _execute_job(source: Path, audio_index: int | None, caption_mode: str, job_id: str, source_profile="general", clip_count=None, *, resume=False):
     validate_profile(source_profile)
     global _CANCEL
-    job_dir = OUTPUT / "jobs" / job_id
+    job_dir = _job_path(job_id)
     cache_key = hashlib.sha256(str(source.resolve()).casefold().encode("utf-8")).hexdigest()[:20]
     cache_dir = ANALYSIS_CACHE / cache_key
     stat = source.stat()
     source_fp = source_fingerprint(source)
-    settings = _read_json(PREFERENCES) or {}
+    if resume:
+        request = _resume_request(job_dir)
+        if request is None or request["source_fingerprint"] != source_fp:
+            raise ValueError("The original recording changed. Generate a new job with this source.")
+        settings = request["preferences"]
+    else:
+        settings = _read_json(PREFERENCES) or {}
+        job_dir.mkdir(parents=True, exist_ok=False)
+        request = {"schema": 1, "source": str(source.resolve()), "source_fingerprint": source_fp,
+                   "audio_index": audio_index, "caption_mode": caption_mode, "source_profile": source_profile,
+                   "clip_count": clip_count, "preferences": settings, "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+        _write_json(job_dir / "job-request.json", request)
+    _publish(state="running", status=f"{'Resuming' if resume else 'Analyzing'} {source.name}", logs=[], job_id=job_id,
+             job_folder=str(job_dir), report=_STATE.get("report") if resume else None, model_status=None, rerender_result=None)
     os.environ["CLIPPER_RENDER_PRESET"] = "fast"
     model_size = "small"
     min_length = int(settings.get("minimum", 20))
@@ -199,10 +230,6 @@ def _execute_job(source: Path, audio_index: int | None, caption_mode: str, job_i
     with _LOCK:
         cancel = _CANCEL or threading.Event()
         _CANCEL = cancel
-    job_dir.mkdir(parents=True, exist_ok=False)
-    started = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    _publish(state="running", status=f"Analyzing {source.name}", logs=[], job_id=job_id,
-             job_folder=str(job_dir), report=None, model_status=None, rerender_result=None)
     manager = ModelManager(model_size, local_files_only=True,
                            status_callback=lambda info: _publish(model_status=info))
     outcome, failure, count = "failed", None, 0
@@ -216,7 +243,8 @@ def _execute_job(source: Path, audio_index: int | None, caption_mode: str, job_i
             transcription_enabled=caption_mode.startswith("Whisper"), audio_index=audio_index,
             caption_source=caption_mode, transcription_task=task, cache_root=cache_dir,
             job_output_folder=job_dir, structure_filter_enabled=settings.get("structure_filter_enabled", True),
-            source_profile=source_profile, editorial_enabled=False, strict_captions=True, continue_on_render_failure=True)
+            source_profile=source_profile, editorial_enabled=False, strict_captions=True, continue_on_render_failure=True,
+            preserve_render_plan=True)
         outcome = "interrupted" if cancel.is_set() else "completed"
     except Exception as exc:
         outcome = "interrupted" if cancel.is_set() or isinstance(exc, InterruptedError) else "failed"
@@ -237,7 +265,7 @@ def _execute_job(source: Path, audio_index: int | None, caption_mode: str, job_i
         fallback_reason = (transcription_message if transcription_message != "transcription cache hit"
                            else transcription_cache.get("fallback_reason"))
         report = {**analysis, "schema": "clipper-personal-preview-job-v1", "job_id": job_id,
-            "job_started_at": started, "job_finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "job_started_at": request["started_at"], "job_finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "job_outcome": outcome, "source": source.name, "source_path": str(source),
             "source_size": stat.st_size, "source_mtime_ns": stat.st_mtime_ns,
             "source_fingerprint": source_fp, "source_fingerprint_method": "SHA-256(resolved path, size, modification time)",
@@ -258,6 +286,7 @@ def _execute_job(source: Path, audio_index: int | None, caption_mode: str, job_i
                         "start": c.get("start"), "end": c.get("end"),
                         "encoder": (c.get("render") or {}).get("encoder"), "encoder_note": (c.get("render") or {}).get("encoder_note"),
                         "zone_warnings": c.get("zone_warnings", []), "selection_reason": c.get("reason", ""),
+                        "possible_replay": c.get("possible_replay"),
                         "technical_validation": c.get("validation", "not validated"),
                         "glossary_replacements": (c.get("render") or {}).get("glossary_replacements", []),
                         "mp4_exists": (job_dir / c.get("filename", "")).is_file(),
@@ -338,6 +367,14 @@ class Handler(BaseHTTPRequestHandler):
             data = PAGE.encode(); self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data); return
         if parsed.path == "/api/status":
             with _LOCK: snapshot = dict(_STATE)
+            job_id = snapshot.get("job_id")
+            report = snapshot.get("report") or {}
+            snapshot["can_resume"] = (
+                snapshot.get("state") in {"interrupted", "failed", "partial"}
+                and report.get("job_outcome") != "completed"
+                and isinstance(job_id, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,80}", job_id))
+                and _resume_request(OUTPUT / "jobs" / job_id) is not None
+            )
             if isinstance(snapshot.get("report"), dict):
                 report = dict(snapshot["report"])
                 job_id = snapshot.get("job_id")
@@ -392,11 +429,17 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc: return self._json({"error": str(exc)}, 400)
         if parsed.path == "/api/jobs":
             jobs = []
-            for path in sorted((OUTPUT / "jobs").glob("*/analysis.json"), reverse=True):
+            for folder in sorted((OUTPUT / "jobs").glob("*"), reverse=True):
                 try:
+                    path = folder / "analysis.json"
+                    if not path.is_file():
+                        request = _resume_request(folder)
+                        if request is not None:
+                            jobs.append({"id": folder.name, "source": Path(request["source"]).name})
+                        continue
                     value = json.loads(path.read_text(encoding="utf-8"))
                     if isinstance(value, dict) and isinstance(value.get("clips"), list):
-                        jobs.append({"id": path.parent.name, "source": value.get("source", path.parent.name)})
+                        jobs.append({"id": folder.name, "source": value.get("source", folder.name)})
                 except (OSError, ValueError):
                     continue
             return self._json(jobs)
@@ -658,12 +701,47 @@ class Handler(BaseHTTPRequestHandler):
             with _LOCK: cancel = _CANCEL
             if cancel: cancel.set(); return self._json({"ok": True})
             return self._json({"error": "No active job"}, 409)
-        if self.path not in {"/api/start", "/api/rerender"}: return self._json({"error": "Not found"}, 404)
+        if self.path not in {"/api/start", "/api/rerender", "/api/resume"}: return self._json({"error": "Not found"}, 404)
         try: body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
         except (ValueError, json.JSONDecodeError): return self._json({"error": "Invalid JSON"}, 400)
+        if not isinstance(body, dict):
+            return self._json({"error": "Expected a JSON object"}, 400)
         with _LOCK:
             if _operation_active():
                 return self._json({"error": "A job or clip render is already running"}, 409)
+        if self.path == "/api/resume":
+            try:
+                job_id = body.get("job_id")
+                folder = _job_path(job_id)
+                request = _resume_request(folder)
+                if request is None:
+                    raise ValueError("This job does not have saved resume settings.")
+                source = Path(request["source"])
+                if source_fingerprint(source) != request["source_fingerprint"]:
+                    raise ValueError("The original recording changed. Generate a new job with this source.")
+            except (OSError, ValueError, TypeError) as exc:
+                return self._json({"error": str(exc)}, 400)
+            with _LOCK:
+                if _operation_active():
+                    return self._json({"error": "An operation is already running"}, 409)
+                # Recheck after validating the source in case another worker just finished this job.
+                try:
+                    report = _read_job(folder)
+                except (OSError, ValueError, TypeError) as exc:
+                    return self._json({"error": str(exc)}, 400)
+                if _saved_outcome(report) not in {"interrupted", "failed", "partial"}:
+                    return self._json({"error": "This job is already complete."}, 400)
+                _CANCEL = threading.Event()
+                _publish(state="running", job_id=job_id, job_folder=str(folder), report=report, status="Resuming job")
+            thread = threading.Thread(target=_run_job,
+                args=(source, request.get("audio_index"), request["caption_mode"], job_id,
+                      request["source_profile"], request.get("clip_count")), kwargs={"resume": True}, daemon=True)
+            try:
+                thread.start()
+            except RuntimeError as exc:
+                _finish_job(state="failed", status=f"Could not resume job: {exc}")
+                return self._json({"error": str(exc)}, 500)
+            return self._json({"job_id": job_id, "state": "running"}, 202)
         if self.path == "/api/rerender":
             try:
                 job_id, clip_id = body.get("job_id"), body.get("clip_id")
